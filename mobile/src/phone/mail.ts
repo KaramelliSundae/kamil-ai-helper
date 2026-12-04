@@ -8,6 +8,7 @@ import { clearMailSettings, MailSettings } from './settings';
 import { updateState } from './store';
 
 const DEFAULT_PORT = 993; // TLS from the first byte: there is no plain connection here at all
+const DEFAULT_POP3_PORT = 995;
 const FIRST_RUN_DAYS = 14;
 
 export type MailItem = CanvasItem & { level: string; thread: string; replyTo: string; messageId: string; references: string; bulk: boolean };
@@ -24,7 +25,7 @@ export function parseMailHost(value: string): { host: string; port: number } | n
 function account(settings: Pick<MailSettings, 'host' | 'user' | 'password'>, protocol: 'imap' | 'pop3' = 'imap') {
   const target = parseMailHost(settings.host);
   if (!target) throw new ImapError('Mail sunucusunun adı geçersiz');
-  return { host: target.host, port: target.port, user: settings.user, password: settings.password, protocol };
+  return { host: target.host, port: protocol === 'pop3' ? DEFAULT_POP3_PORT : target.port, user: settings.user, password: settings.password, protocol };
 }
 
 function refused(error: unknown): Error {

@@ -99,11 +99,12 @@ def ingest(store: Store, settings: Settings, items: list[Item], now: datetime, b
     spam_on = store.get_meta("spam_filter_enabled") != "0"
     known_senders = store.mail_senders() if spam_on and any(item.kind == "mail" for item in items) else set()
     for item in items:
-        # A mail protocol switch (IMAP <-> POP3 fallback) keys the same mail differently, so it can look like
-        # a brand-new item here under its new key even though it was already seen and reported once.
-        reappeared = item.kind == "mail" and bool(item.message_id) and store.get_item(item.key) is None and store.has_message_id(item.message_id)
+        # A mail protocol switch (IMAP <-> POP3 fallback) or a server UID renumbering keys the same mail
+        # differently, so it can look like a brand-new item even though it was already stored and reported.
+        if item.kind == "mail" and bool(item.message_id) and store.get_item(item.key) is None and store.has_message_id(item.message_id):
+            continue
         for change in store.upsert(item, now):
-            if not baseline and not (reappeared and change.type == "new"):
+            if not baseline:
                 record_change(store, settings, item, change, now)
                 count += 1
         if spam_on and item.kind == "mail":

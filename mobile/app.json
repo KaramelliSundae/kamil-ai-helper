@@ -2,7 +2,7 @@
   "expo": {
     "name": "AI Ders",
     "slug": "ai-ders",
-    "version": "0.2.19",
+    "version": "0.2.20",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",

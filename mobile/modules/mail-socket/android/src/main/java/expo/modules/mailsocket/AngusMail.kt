@@ -363,16 +363,18 @@ private fun readMailPop3(request: ReadRequest): Map<String, Any?> =
   pop3Inbox(request.host, request.port, request.user, request.password) { folder ->
     val lastSeen = request.lastUid?.toLong()
     val withIds = folder.messages.map { it to pop3ItemId(folder.getUID(it)) }
+    val highest = withIds.maxOfOrNull { it.second } ?: -1L
+    val reset = lastSeen == null || (highest > 0 && lastSeen > highest)
     val ordered = withIds
-      .filter { (_, id) -> lastSeen == null || id > lastSeen }
+      .filter { (_, id) -> reset || id > lastSeen!! }
       .sortedBy { (_, id) -> id }
-      .let { if (lastSeen == null) it.takeLast(MOST_PER_ROUND) else it.take(MOST_PER_ROUND) }
+      .let { if (reset) it.takeLast(MOST_PER_ROUND) else it.take(MOST_PER_ROUND) }
     val mails = ordered.map { (message, id) ->
       val big = runCatching { message.size > MAX_MAIL_BYTES }.getOrDefault(false)
       parsedFromMessage(id, message as MimeMessage, skipBody = big)
     }
-    val newest = withIds.maxOfOrNull { it.second } ?: -1L
-    val lastUid = maxOf(lastSeen ?: -1L, newest)
+    val newest = ordered.lastOrNull()?.second ?: -1L
+    val lastUid = if (reset) maxOf(highest, newest) else maxOf(lastSeen!!, newest)
     mapOf("uidvalidity" to 0.0, "lastUid" to lastUid.toDouble(), "mails" to mails)
   }
 
@@ -386,19 +388,21 @@ fun readMail(request: ReadRequest): Map<String, Any?> =
     val validity = folder.uidValidity
     val next = folder.uidNext
     val lastSeen = request.lastUid?.toLong()
-    if (lastSeen != null && request.uidvalidity?.toLong() != validity) {
+    val renumbered = lastSeen != null && (request.uidvalidity?.toLong() != validity || (next > 0 && lastSeen >= next))
+    val useCursor = lastSeen != null && !renumbered
+    if (renumbered && request.sinceMs <= 0.0) {
       return@inbox mapOf("uidvalidity" to validity.toDouble(), "lastUid" to (next - 1).toDouble(), "mails" to emptyList<Any>())
     }
-    val messages = if (lastSeen != null) {
-      folder.getMessagesByUID(lastSeen + 1, UIDFolder.LASTUID).filterNotNull().toTypedArray()
+    val messages = if (useCursor) {
+      folder.getMessagesByUID(lastSeen!! + 1, UIDFolder.LASTUID).filterNotNull().toTypedArray()
     } else {
       folder.search(ReceivedDateTerm(ComparisonTerm.GE, Date(request.sinceMs.toLong())))
     }
     folder.fetch(messages, FetchProfile().apply { add(UIDFolder.FetchProfileItem.UID) })
     val ordered = messages.map { it to folder.getUID(it) }
-      .filter { (_, uid) -> lastSeen == null || uid > lastSeen }
+      .filter { (_, uid) -> !useCursor || uid > lastSeen!! }
       .sortedBy { (_, uid) -> uid }
-      .let { if (lastSeen != null) it.take(MOST_PER_ROUND) else it }
+      .let { if (useCursor) it.take(MOST_PER_ROUND) else it }
     val mails = ordered.map { (message, uid) ->
       // The start of the mail only, and PEEK: it stays unread, and a big attachment is never downloaded.
       val body = folder.doCommand(IMAPFolder.ProtocolCommand { protocol ->
@@ -408,6 +412,6 @@ fun readMail(request: ReadRequest): Map<String, Any?> =
     }
     val newest = ordered.lastOrNull()?.second ?: -1L
     // Mail that arrived after the folder opened may be in this batch already, so the next round must not fetch it again.
-    val lastUid = if (lastSeen != null) maxOf(lastSeen, newest) else maxOf(next - 1, newest)
+    val lastUid = if (useCursor) maxOf(lastSeen!!, newest) else maxOf(next - 1, newest)
     mapOf("uidvalidity" to validity.toDouble(), "lastUid" to lastUid.toDouble(), "mails" to mails)
   }

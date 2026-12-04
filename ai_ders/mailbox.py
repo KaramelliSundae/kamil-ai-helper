@@ -176,7 +176,7 @@ class Mailbox:
             box.folder.set(folder, readonly=True)
             status = box.folder.status(folder, ["UIDVALIDITY", "UIDNEXT"])
             uidvalidity, uidnext = int(status["UIDVALIDITY"]), int(status["UIDNEXT"])
-            if cursor is None or cursor.uidvalidity != uidvalidity:
+            if cursor is None or cursor.uidvalidity != uidvalidity or cursor.last_uid >= uidnext:
                 uids = sorted(map(int, box.uids(AND(date_gte=since.date()))))[-MAX_SENT_PER_POLL:]
                 last = max([uidnext - 1, *uids])
             else:
@@ -200,22 +200,32 @@ class Mailbox:
             try:
                 if isinstance(cursor, Pop3Cursor) and since is not None:
                     return self._fetch_recent_imap(since)
-                return self._fetch_new_imap(cursor if isinstance(cursor, Cursor) else None)
+                return self._fetch_new_imap(cursor if isinstance(cursor, Cursor) else None, since=since)
             except SandboxUnavailable:
                 raise  # the mail-parsing sandbox is down, not IMAP: POP3 would hit the same wall
             except Exception as error:  # noqa: BLE001 - imaplib raises several unrelated types
                 log.warning("mail: IMAP unavailable this round, falling back to POP3: %s", error)
         return self._fetch_pop3(cursor.last_item_id if isinstance(cursor, Pop3Cursor) else None)
 
-    def _fetch_new_imap(self, cursor: Cursor | None) -> tuple[list[Item], Cursor]:
+    def _fetch_new_imap(self, cursor: Cursor | None, since: datetime | None = None) -> tuple[list[Item], Cursor]:
         box = self._connect()
         try:
             status = box.folder.status(FOLDER, ["UIDVALIDITY", "UIDNEXT"])
             uidvalidity, uidnext = int(status["UIDVALIDITY"]), int(status["UIDNEXT"])
-            # A new UIDVALIDITY means the server renumbered the folder: old UIDs mean nothing now.
-            if cursor is None or cursor.uidvalidity != uidvalidity:
-                if cursor is not None:
-                    log.warning("mailbox UIDVALIDITY changed; continuing from the newest mail")
+            # A new UIDVALIDITY — or a UIDNEXT that dropped below our cursor (some servers renumber
+            # during a migration without bumping UIDVALIDITY) — means old UIDs are meaningless now.
+            renumbered = cursor is not None and (cursor.uidvalidity != uidvalidity or cursor.last_uid >= uidnext)
+            if cursor is None or renumbered:
+                if renumbered:
+                    log.warning(
+                        "mailbox UIDs reset (cursor=%d:%d, server=%d:%d); %s",
+                        cursor.uidvalidity, cursor.last_uid, uidvalidity, uidnext,
+                        "re-reading recent mail" if since is not None else "continuing from the newest mail",
+                    )
+                    if since is not None:
+                        uids = sorted(map(int, box.uids(AND(date_gte=since.date()))))[-MAX_PER_POLL:]
+                        last = max([uidnext - 1, *uids])
+                        return self._items(box, uids, uidvalidity), Cursor(uidvalidity, last)
                 return [], Cursor(uidvalidity, uidnext - 1)
 
             last = cursor.last_uid
@@ -316,15 +326,18 @@ class Mailbox:
         pop = self._pop3_connect()
         try:
             rows = self._pop3_rows(pop)
-            if last_item_id is None:
-                # No usable cursor (first run, or just crossed over from IMAP): the newest mail only, since
-                # POP3 cannot filter by date without fetching every header.
+            highest = max((item_id for _, item_id, _ in rows), default=0)
+            reset = last_item_id is None or (highest > 0 and last_item_id > highest)
+            if reset:
+                # No usable cursor (first run, crossed over from IMAP, or server renumbered UIDLs):
+                # the newest mail only, since POP3 cannot filter by date without fetching every header.
                 rows = rows[-MAX_PER_POLL:]
             else:
                 rows = [row for row in rows if row[1] > last_item_id][:MAX_PER_POLL]
             entries = [(f"mail:pop3:{item_id}", self._pop3_raw(pop, seq, size)) for seq, item_id, size in rows]
-            newest = max((item_id for _, item_id, _ in rows), default=last_item_id or 0)
-            return self._parsed_items(entries), Pop3Cursor(max(newest, last_item_id or 0))
+            newest = max((item_id for _, item_id, _ in rows), default=0)
+            cursor_id = max(highest, newest) if reset else max(last_item_id or 0, newest)
+            return self._parsed_items(entries), Pop3Cursor(cursor_id)
         finally:
             with suppress(Exception):
                 pop.quit()

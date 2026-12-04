@@ -202,6 +202,13 @@ def test_pop3_cursor_only_returns_mail_past_the_last_item_id():
     assert cursor == Pop3Cursor(101)
 
 
+def test_pop3_recovers_when_uidls_reset_downward():
+    pop3 = FakePop3({1: raw_mail("Yeni")}, first_item_id=3469)
+    items, cursor = mailbox_for(FakeBox({}), pop3=pop3).fetch_new(Pop3Cursor(14133), mode="pop3")
+    assert [i.key for i in items] == ["mail:pop3:3469"]
+    assert cursor == Pop3Cursor(3469)
+
+
 def test_pop3_first_run_takes_only_the_newest():
     pop3 = FakePop3({uid: raw_mail() for uid in range(1, MAX_PER_POLL + 6)}, first_item_id=1)
     items, cursor = mailbox_for(FakeBox({}), pop3=pop3).fetch_new(None, mode="pop3")
@@ -278,6 +285,20 @@ def test_renumbered_folder_restarts_instead_of_misreading_uids():
     box = FakeBox({7: raw_mail()}, uidvalidity=9, uidnext=8)
     items, cursor = mailbox_for(box).fetch_new(Cursor(5, 100))
     assert items == [] and cursor == Cursor(9, 7)
+
+
+def test_uidnext_below_cursor_with_same_uidvalidity_recovers_recent_mail():
+    # Some servers (e.g. Zimbra after a migration) renumber UIDs downward without bumping UIDVALIDITY.
+    box = FakeBox({3560: raw_mail("İlk"), 3563: raw_mail("Son")}, uidvalidity=1, uidnext=3564)
+    items, cursor = mailbox_for(box).fetch_new(Cursor(1, 14133), since=datetime(2026, 11, 20, tzinfo=UTC))
+    assert [i.key for i in items] == ["mail:1:3560", "mail:1:3563"]
+    assert cursor == Cursor(1, 3563)
+
+
+def test_uidnext_below_cursor_without_since_resets_cursor():
+    box = FakeBox({3563: raw_mail()}, uidvalidity=1, uidnext=3564)
+    items, cursor = mailbox_for(box).fetch_new(Cursor(1, 14133))
+    assert items == [] and cursor == Cursor(1, 3563)
 
 
 def test_cursor_advances_to_the_last_mail_read():
@@ -392,3 +413,11 @@ def test_sent_mail_is_read_a_few_at_a_time():
     assert len(first) == MAX_SENT_PER_POLL and cursor == Cursor(5, 50)  # history: only the newest few
     later, cursor = mailbox_for(box).fetch_sent(Cursor(5, 10), datetime(2026, 10, 20, tzinfo=UTC))
     assert len(later) == MAX_SENT_PER_POLL and cursor == Cursor(5, 10 + MAX_SENT_PER_POLL)  # the rest next round
+
+
+def test_fetch_sent_recovers_when_uidnext_drops_below_cursor():
+    box = FakeBox({3507: sent_mail()}, uidvalidity=1, uidnext=3508)
+    box.folders = [folder("Sent", "\\Sent")]
+    items, cursor = mailbox_for(box).fetch_sent(Cursor(1, 14060), datetime(2026, 11, 20, tzinfo=UTC))
+    assert [i.key for i in items] == ["mail:out:1:3507"]
+    assert cursor == Cursor(1, 3507)

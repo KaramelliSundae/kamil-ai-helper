@@ -411,11 +411,11 @@ export async function poll(now = new Date(), background = false): Promise<PollRe
       const knownSenders = spamOn ? new Set(knownMail.map((i) => splitSender(i.sender).address.toLowerCase()).filter(Boolean)) : new Set<string>();
       const knownMessageIds = new Set(knownMail.map((i) => i.messageId).filter(Boolean));
       for (const item of mail.items) {
-        // A mail protocol switch (IMAP <-> POP3 fallback) keys the same mail differently, so it can look
-        // like a brand-new item here under its new key even though it was already seen and reported once.
-        const reappeared = !!item.messageId && !state.items[item.key] && knownMessageIds.has(item.messageId);
+        // A mail protocol switch (IMAP <-> POP3 fallback) or a server UID renumbering keys the same mail
+        // differently, so it can look like a brand-new item even though it was already stored and reported.
+        if (!!item.messageId && !state.items[item.key] && knownMessageIds.has(item.messageId)) continue;
         for (const change of upsert(state, item, stamp)) {
-          if (!firstRun && !(reappeared && change.type === 'new')) recordChange(state, item, change, now);
+          if (!firstRun) recordChange(state, item, change, now);
         }
         if (spamOn) {
           const result = scoreMail(item.sender, item.title, item.body, !!item.messageId, item.bulk, state.meta.schoolDomain ?? '', knownSenders);

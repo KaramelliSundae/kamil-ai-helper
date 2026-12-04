@@ -212,6 +212,7 @@ def test_mail_seen_again_under_a_different_protocol_key_is_not_renotified(store,
     box.items = [Item(key="mail:pop3:9001", kind="mail", title="Vize", level=HIGH, message_id="<a@uni.example.edu>")]
     run_poll(store, settings, None, box, NOW)
     assert [e.type for e in events(store)] == ["new"]  # still just the one
+    assert store.get_item("mail:pop3:9001") is None  # no duplicate item row either
 
 
 def test_cursor_survives_between_runs(store, settings):
