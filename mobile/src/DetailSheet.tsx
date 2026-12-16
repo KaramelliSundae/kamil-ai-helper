@@ -4,6 +4,7 @@ import {
   Column,
   FilledTonalButton,
   FlowRow,
+  HorizontalDivider,
   Icon,
   Image,
   LoadingIndicator,
@@ -36,11 +37,12 @@ import { formatDate, tidyText, timeLeft } from './format';
 import { icons } from './icons';
 import { LinkDialog, MailBody } from './MailBody';
 import { loadMailImage } from './mailImages';
-import { hostOf, linkRisk, LinkRisk, splitSender } from './mailText';
+import { hostOf, linkRisk, LinkRisk, mailPreview, splitSender } from './mailText';
+import { isOutgoing } from './mailThread';
 import { EventPicker } from './EventPicker';
 import { TaskPicker } from './TaskPicker';
 import { ReplyComposer } from './ReplyComposer';
-import { Notice, rounded, shapes } from './ui';
+import { groupedShape, Notice, rounded, shapes } from './ui';
 
 /** What the list already knows, shown until the full record arrives (and kept when there is none). */
 export type DetailTarget = { key: string; title: string; body?: string; url?: string; when?: string; earlier?: string[] };
@@ -73,6 +75,7 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
   const colors = useMaterialColors();
   const [detail, setDetail] = useState<ItemDetail | null>(null);
   const [earlier, setEarlier] = useState<ItemDetail[]>([]);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [replying, setReplying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [note, setNote] = useState<string | null>(null);
@@ -103,6 +106,7 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
   };
 
   useEffect(() => {
+    setExpanded({});
     let live = true;
     api
       .item(connection, target.key)
@@ -131,6 +135,7 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
   // The rest of a conversation, oldest first. One that cannot be read just stays out.
   const earlierKeys = (target.earlier ?? []).join('|');
   useEffect(() => {
+    setExpanded({});
     let live = true;
     const keys = earlierKeys ? earlierKeys.split('|') : [];
     Promise.all(keys.map((key) => api.item(connection, key).catch(() => null))).then((found) => {
@@ -143,6 +148,7 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
 
   const kind = detail?.kind ?? (target.key.startsWith('mail:') ? 'mail' : undefined);
   const mail = kind === 'mail';
+  const isThread = mail && earlier.length > 0;
   const work = !!kind && WORK.has(kind);
   const url = detail?.url || target.url || '';
   // With a record, only its own text: an assignment without a description must not show the reminder's line.
@@ -154,6 +160,9 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
   const remindable = !!tasksEnabled && !!detail && !work && !unreadable;
   // The calendar needs no Google account: without one the phone's own calendar app opens with the event filled in.
   const datable = !!detail && !work && !unreadable;
+  const toggleMessage = (key: string, defaultOpen: boolean) => {
+    setExpanded((prev) => ({ ...prev, [key]: !(prev[key] ?? defaultOpen) }));
+  };
 
   const addTask = async () => {
     setError(null);
@@ -190,7 +199,7 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
         <Column verticalArrangement={{ spacedBy: 6 }}>
           {kind ? (
             <Text color={colors.primary} style={{ typography: 'labelLarge', fontWeight: '700' }}>
-              {KIND_NAMES[kind] ?? kind}
+              {isThread ? `Konuşma · ${earlier.length + 1} mesaj` : (KIND_NAMES[kind] ?? kind)}
             </Text>
           ) : null}
           <Text color={colors.onSurface} style={{ typography: 'headlineSmall', fontWeight: '700', lineBreak: 'heading' }}>
@@ -198,26 +207,63 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
           </Text>
         </Column>
 
-        {/* Up here as well: a long conversation would otherwise push it far down. */}
-        {(mail && detail?.replyTo && !replying) || (datable && !findingEvents) ? (
-          <FlowRow horizontalArrangement={{ spacedBy: 8 }} verticalArrangement={{ spacedBy: 8 }}>
-            {mail && detail?.replyTo && !replying ? (
-              <Button onClick={() => { setNote(null); setReplying(true); }}>
-                <Icon source={icons.mail} size={18} />
-                <Text modifiers={[paddingAll(4)]}>Yanıtla</Text>
-              </Button>
-            ) : null}
-            {datable && !findingEvents ? (
-              <FilledTonalButton onClick={() => { setNote(null); setFindingEvents(true); }}>
-                <Icon source={icons.event} size={18} />
-                <Text modifiers={[paddingAll(4)]}>Takvime ekle</Text>
-              </FilledTonalButton>
-            ) : null}
-          </FlowRow>
-        ) : null}
-
         {error ? <Notice tone="error">{error}</Notice> : null}
         {note ? <Notice>{note}</Notice> : null}
+
+        {mail ? (
+          <Column verticalArrangement={{ spacedBy: 3 }} modifiers={[fillMaxWidth()]}>
+            {earlier.map((message, index) => (
+              <MailMessageCard
+                key={message.key}
+                connection={connection}
+                itemKey={message.key}
+                sender={message.sender}
+                when={message.postedAt}
+                body={tidyText(message.body)}
+                files={message.attachments ?? []}
+                spamReasons={message.spam?.reasons}
+                expanded={expanded[message.key] ?? false}
+                collapsible
+                onToggle={() => toggleMessage(message.key, false)}
+                shape={groupedShape(index === 0, false)}
+              />
+            ))}
+            <MailMessageCard
+              connection={connection}
+              itemKey={target.key}
+              sender={detail?.sender ?? ''}
+              when={when}
+              body={body}
+              files={files}
+              spamReasons={spamReasons}
+              loading={loading}
+              unreadable={unreadable}
+              expanded={expanded[target.key] ?? true}
+              collapsible={isThread}
+              onToggle={() => toggleMessage(target.key, true)}
+              shape={isThread ? groupedShape(false, true) : rounded(24)}
+            />
+          </Column>
+        ) : (
+          <>
+            <WorkInfo detail={detail} when={when} work={work} />
+            <Surface color={colors.surfaceContainerLowest ?? colors.surface} shape={rounded(24)} modifiers={[fillMaxWidth()]}>
+              <Column modifiers={[paddingAll(CARD_PADDING)]}>
+                {loading ? (
+                  <LoadingIndicator modifiers={[paddingAll(16)]} />
+                ) : body ? (
+                  <MailBody body={body} />
+                ) : (
+                  <Text color={colors.onSurfaceVariant} style={{ typography: 'bodyLarge' }}>
+                    Açıklama yok.
+                  </Text>
+                )}
+              </Column>
+            </Surface>
+            {files.length ? <Attachments connection={connection} files={files} /> : null}
+          </>
+        )}
+
         {findingEvents ? (
           <EventPicker
             connection={connection}
@@ -253,50 +299,6 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
             onCancel={() => setReplying(false)}
           />
         ) : null}
-
-        {earlier.map((message) => (
-          <Column key={message.key} verticalArrangement={{ spacedBy: 8 }} modifiers={[fillMaxWidth()]}>
-            <SenderRow sender={message.sender} when={message.postedAt} />
-            <Surface color={colors.surfaceContainerLow} shape={rounded(24)} modifiers={[fillMaxWidth()]}>
-              <Column modifiers={[paddingAll(CARD_PADDING)]}>
-                <MailBody body={tidyText(message.body)} spamReasons={message.spam?.reasons} />
-              </Column>
-            </Surface>
-          </Column>
-        ))}
-
-        {mail && detail ? (
-          <SenderRow sender={detail.sender} when={when} />
-        ) : (
-          <WorkInfo detail={detail} when={when} work={work} />
-        )}
-
-        {mail && spamReasons?.length ? (
-          <Notice tone="error">
-            {`Bu mail şüpheli: ${spamReasons.join(' ')} Bağlantılarına tıklamadan önce 15 saniye beklet, şifre ya da kişisel bilgi girme.`}
-          </Notice>
-        ) : null}
-
-        <Surface color={colors.surfaceContainerLowest ?? colors.surface} shape={rounded(24)} modifiers={[fillMaxWidth()]}>
-          <Column modifiers={[paddingAll(CARD_PADDING)]}>
-            {loading ? (
-              <LoadingIndicator modifiers={[paddingAll(16)]} />
-            ) : unreadable ? (
-              <Notice tone="error">
-                Bu mail güvenli okuyucuda açılamadı: bozuk ya da zararlı olabilir. Gerekirse webmailde dikkatle bak.
-              </Notice>
-            ) : body ? (
-              <MailBody body={body} spamReasons={spamReasons ?? undefined} />
-            ) : (
-              <Text color={colors.onSurfaceVariant} style={{ typography: 'bodyLarge' }}>
-                {files.some((f) => f.image) ? 'Bu mailde yazı yok, içerik görsellerde.' : 'Açıklama yok.'}
-              </Text>
-            )}
-          </Column>
-        </Surface>
-
-        {files.length ? <Attachments connection={connection} files={files} /> : null}
-
         {picking ? (
           <TaskPicker
             connection={connection}
@@ -314,6 +316,18 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
           />
         ) : null}
         <FlowRow horizontalArrangement={{ spacedBy: 8 }} verticalArrangement={{ spacedBy: 8 }}>
+          {mail && detail?.replyTo && !replying ? (
+            <Button onClick={() => { setNote(null); setReplying(true); }}>
+              <Icon source={icons.mail} size={18} />
+              <Text modifiers={[paddingAll(4)]}>Yanıtla</Text>
+            </Button>
+          ) : null}
+          {datable && !findingEvents ? (
+            <FilledTonalButton onClick={() => { setNote(null); setFindingEvents(true); }}>
+              <Icon source={icons.event} size={18} />
+              <Text modifiers={[paddingAll(4)]}>Takvime ekle</Text>
+            </FilledTonalButton>
+          ) : null}
           {(work && tasksEnabled || remindable) && taskAdded ? (
             <OutlinedButton onClick={() => setConfirmRemove(true)}>
               <Icon source={icons.taskDone} size={18} />
@@ -359,29 +373,140 @@ export function DetailSheet({ connection, target, tasksEnabled, inTasks, onClose
   );
 }
 
-function SenderRow({ sender, when }: { sender: string; when: string | null }) {
+function MailMessageCard({ connection, itemKey, sender, when, body, files, spamReasons, loading, unreadable, expanded, collapsible, onToggle, shape }: {
+  connection: Connection;
+  itemKey: string;
+  sender: string;
+  when: string | null;
+  body: string;
+  files: Attachment[];
+  spamReasons?: string[] | null;
+  loading?: boolean;
+  unreadable?: boolean;
+  expanded: boolean;
+  collapsible: boolean;
+  onToggle: () => void;
+  shape: ReturnType<typeof groupedShape>;
+}) {
+  const colors = useMaterialColors();
+  const outgoing = isOutgoing(itemKey);
+  const { name } = splitSender(sender);
+  const displayName = outgoing ? 'Sen' : (name || 'Mail');
+  const initial = (displayName.match(/\p{L}/u)?.[0] ?? '?').toLocaleUpperCase('tr');
+
+  if (!expanded) {
+    const snippet = mailPreview(body) || (files.length ? `Ekler · ${files.length}` : 'Açıklama yok.');
+    return (
+      <Surface color={colors.surfaceContainer} shape={shape} onClick={onToggle} modifiers={[fillMaxWidth()]}>
+        <Row modifiers={[padding(16, 12, 16, 12)]} horizontalArrangement={{ spacedBy: 12 }} verticalAlignment="center">
+          <Box
+            contentAlignment="center"
+            modifiers={[size(36, 36), clip(shapes.Cookie9Sided), background(outgoing ? colors.secondaryContainer : colors.primaryContainer)]}>
+            <Text color={outgoing ? colors.onSecondaryContainer : colors.onPrimaryContainer} style={{ typography: 'titleSmall', fontWeight: '700' }}>
+              {initial}
+            </Text>
+          </Box>
+          <Column modifiers={[weight(1)]} verticalArrangement={{ spacedBy: 2 }}>
+            <Row horizontalArrangement={{ spacedBy: 6 }} verticalAlignment="center">
+              <Text
+                color={outgoing ? colors.primary : colors.onSurface}
+                maxLines={1}
+                overflow="ellipsis"
+                modifiers={[weight(1)]}
+                style={{ typography: 'titleSmall', fontWeight: '600' }}>
+                {displayName}
+              </Text>
+              {files.length ? <Icon source={icons.attachment} size={15} tint={colors.onSurfaceVariant} /> : null}
+              {when ? (
+                <Text color={colors.outline} style={{ typography: 'labelSmall' }}>
+                  {formatDate(when)}
+                </Text>
+              ) : null}
+            </Row>
+            <Text color={colors.onSurfaceVariant} maxLines={1} overflow="ellipsis" style={{ typography: 'bodySmall' }}>
+              {snippet}
+            </Text>
+          </Column>
+        </Row>
+      </Surface>
+    );
+  }
+
+  return (
+    <Surface color={colors.surfaceContainerLowest ?? colors.surface} shape={shape} modifiers={[fillMaxWidth()]}>
+      <Column modifiers={[fillMaxWidth()]}>
+        {sender ? (
+          <Surface
+            color={colors.surfaceContainerLowest ?? colors.surface}
+            onClick={collapsible ? onToggle : undefined}
+            modifiers={[fillMaxWidth()]}>
+            <Column modifiers={[padding(CARD_PADDING, 16, CARD_PADDING, 14)]}>
+              <SenderRow sender={sender} when={when} outgoing={outgoing} />
+            </Column>
+          </Surface>
+        ) : null}
+        {sender ? <HorizontalDivider color={colors.outlineVariant} /> : null}
+        <Column modifiers={[paddingAll(CARD_PADDING)]} verticalArrangement={{ spacedBy: 14 }}>
+          {spamReasons?.length ? (
+            <Notice tone="error">
+              {`Bu mail şüpheli: ${spamReasons.join(' ')} Bağlantılarına tıklamadan önce 15 saniye beklet, şifre ya da kişisel bilgi girme.`}
+            </Notice>
+          ) : null}
+          {loading ? (
+            <LoadingIndicator modifiers={[paddingAll(16)]} />
+          ) : unreadable ? (
+            <Notice tone="error">
+              Bu mail güvenli okuyucuda açılamadı: bozuk ya da zararlı olabilir. Gerekirse webmailde dikkatle bak.
+            </Notice>
+          ) : body ? (
+            <MailBody body={body} spamReasons={spamReasons ?? undefined} />
+          ) : (
+            <Text color={colors.onSurfaceVariant} style={{ typography: 'bodyLarge' }}>
+              {files.some((f) => f.image) ? 'Bu mailde yazı yok, içerik görsellerde.' : 'Açıklama yok.'}
+            </Text>
+          )}
+          {files.length ? (
+            <>
+              <HorizontalDivider color={colors.outlineVariant} />
+              <Attachments connection={connection} files={files} embedded />
+            </>
+          ) : null}
+        </Column>
+      </Column>
+    </Surface>
+  );
+}
+
+function SenderRow({ sender, when, outgoing = false }: { sender: string; when: string | null; outgoing?: boolean }) {
   const colors = useMaterialColors();
   const { name, address } = splitSender(sender);
-  const initial = (name.match(/\p{L}/u)?.[0] ?? '?').toLocaleUpperCase('tr');
+  const displayName = outgoing ? 'Sen' : name;
+  const initial = (displayName.match(/\p{L}/u)?.[0] ?? '?').toLocaleUpperCase('tr');
   return (
     <Row horizontalArrangement={{ spacedBy: 12 }} verticalAlignment="center" modifiers={[fillMaxWidth()]}>
-      <Box contentAlignment="center" modifiers={[size(44, 44), clip(shapes.Cookie9Sided), background(colors.primaryContainer)]}>
-        <Text color={colors.onPrimaryContainer} style={{ typography: 'titleMedium', fontWeight: '700' }}>
+      <Box
+        contentAlignment="center"
+        modifiers={[size(40, 40), clip(shapes.Cookie9Sided), background(outgoing ? colors.secondaryContainer : colors.primaryContainer)]}>
+        <Text color={outgoing ? colors.onSecondaryContainer : colors.onPrimaryContainer} style={{ typography: 'titleMedium', fontWeight: '700' }}>
           {initial}
         </Text>
       </Box>
       <Column modifiers={[weight(1)]}>
-        <Text color={colors.onSurface} maxLines={1} overflow="ellipsis" style={{ typography: 'titleMedium', fontWeight: '600' }}>
-          {name}
+        <Text
+          color={outgoing ? colors.primary : colors.onSurface}
+          maxLines={1}
+          overflow="ellipsis"
+          style={{ typography: 'titleMedium', fontWeight: '600' }}>
+          {displayName}
         </Text>
-        {address && address !== name ? (
+        {address && address !== displayName ? (
           <Text color={colors.onSurfaceVariant} maxLines={1} overflow="ellipsis" style={{ typography: 'bodySmall' }}>
             {address}
           </Text>
         ) : null}
       </Column>
       {when ? (
-        <Text color={colors.outline} style={{ typography: 'labelMedium' }}>
+        <Text color={colors.outline} style={{ typography: 'labelSmall' }}>
           {formatDate(when)}
         </Text>
       ) : null}
@@ -423,7 +548,7 @@ function fileSize(bytes: number): string {
 }
 
 /** Images stay off until asked for, and come only as the server's sandbox re-drew them. Other files are listed. */
-function Attachments({ connection, files }: { connection: Connection; files: Attachment[] }) {
+function Attachments({ connection, files, embedded = false }: { connection: Connection; files: Attachment[]; embedded?: boolean }) {
   const colors = useMaterialColors();
   const { width: windowWidth } = useWindowDimensions();
   const images = files.filter((f) => f.image);
@@ -448,50 +573,55 @@ function Attachments({ connection, files }: { connection: Connection; files: Att
     setLoading(false);
   };
 
+  const content = (
+    <Column modifiers={embedded ? [fillMaxWidth()] : [paddingAll(CARD_PADDING)]} verticalArrangement={{ spacedBy: 12 }}>
+      <Text color={colors.onSurface} style={{ typography: 'titleSmall', fontWeight: '700' }}>
+        {`Ekler · ${files.length}`}
+      </Text>
+      {images.length && !Object.keys(shown).length ? (
+        <Surface color={colors.secondaryContainer} contentColor={colors.onSecondaryContainer} shape={rounded(18)}
+          onClick={loading ? undefined : () => void show()} modifiers={[fillMaxWidth()]}>
+          <Row modifiers={[paddingAll(14)]} horizontalArrangement={{ spacedBy: 12 }} verticalAlignment="center">
+            {loading ? <LoadingIndicator modifiers={[size(24, 24)]} /> : <Icon source={icons.image} size={22} tint={colors.onSecondaryContainer} />}
+            <Column modifiers={[weight(1)]}>
+              <Text style={{ typography: 'titleSmall', fontWeight: '600' }}>{`Görselleri göster (${images.length})`}</Text>
+              <Text color={colors.onSurfaceVariant} style={{ typography: 'bodySmall' }}>
+                Sunucuda yalıtılmış olarak yeniden çizildi, gönderenin dosyası telefona gelmez.
+              </Text>
+            </Column>
+          </Row>
+        </Surface>
+      ) : null}
+      {images.map((file) =>
+        shown[file.image!] ? (
+          <Image key={file.image!} source={{ uri: shown[file.image!] }} contentScale="fit" contentDescription={file.name}
+            modifiers={[fillMaxWidth(), height(Math.round((width * file.height) / Math.max(file.width, 1))), clip(Shapes.RoundedCorner(16))]} />
+        ) : null,
+      )}
+      {error ? <Notice tone="error">{error}</Notice> : null}
+      {others.map((file, index) => (
+        <Row key={index} horizontalArrangement={{ spacedBy: 12 }} verticalAlignment="center">
+          <Icon source={icons.attachment} size={20} tint={colors.onSurfaceVariant} />
+          <Text color={colors.onSurface} maxLines={1} overflow="ellipsis" modifiers={[weight(1)]} style={{ typography: 'bodyMedium' }}>
+            {file.name || 'adsız dosya'}
+          </Text>
+          <Text color={colors.outline} style={{ typography: 'labelMedium' }}>
+            {fileSize(file.size)}
+          </Text>
+        </Row>
+      ))}
+      {others.length ? (
+        <Text color={colors.outline} style={{ typography: 'bodySmall' }}>
+          Dosyalar güvenlik için uygulamada açılmaz. Gerekirse webmailden indir.
+        </Text>
+      ) : null}
+    </Column>
+  );
+
+  if (embedded) return content;
   return (
     <Surface color={colors.surfaceContainerLowest ?? colors.surface} shape={rounded(24)} modifiers={[fillMaxWidth()]}>
-      <Column modifiers={[paddingAll(CARD_PADDING)]} verticalArrangement={{ spacedBy: 12 }}>
-        <Text color={colors.onSurface} style={{ typography: 'titleSmall', fontWeight: '700' }}>
-          {`Ekler · ${files.length}`}
-        </Text>
-        {images.length && !Object.keys(shown).length ? (
-          <Surface color={colors.secondaryContainer} contentColor={colors.onSecondaryContainer} shape={rounded(18)}
-            onClick={loading ? undefined : () => void show()} modifiers={[fillMaxWidth()]}>
-            <Row modifiers={[paddingAll(14)]} horizontalArrangement={{ spacedBy: 12 }} verticalAlignment="center">
-              {loading ? <LoadingIndicator modifiers={[size(24, 24)]} /> : <Icon source={icons.image} size={22} tint={colors.onSecondaryContainer} />}
-              <Column modifiers={[weight(1)]}>
-                <Text style={{ typography: 'titleSmall', fontWeight: '600' }}>{`Görselleri göster (${images.length})`}</Text>
-                <Text color={colors.onSurfaceVariant} style={{ typography: 'bodySmall' }}>
-                  Sunucuda yalıtılmış olarak yeniden çizildi, gönderenin dosyası telefona gelmez.
-                </Text>
-              </Column>
-            </Row>
-          </Surface>
-        ) : null}
-        {images.map((file) =>
-          shown[file.image!] ? (
-            <Image key={file.image!} source={{ uri: shown[file.image!] }} contentScale="fit" contentDescription={file.name}
-              modifiers={[fillMaxWidth(), height(Math.round((width * file.height) / Math.max(file.width, 1))), clip(Shapes.RoundedCorner(16))]} />
-          ) : null,
-        )}
-        {error ? <Notice tone="error">{error}</Notice> : null}
-        {others.map((file, index) => (
-          <Row key={index} horizontalArrangement={{ spacedBy: 12 }} verticalAlignment="center">
-            <Icon source={icons.attachment} size={20} tint={colors.onSurfaceVariant} />
-            <Text color={colors.onSurface} maxLines={1} overflow="ellipsis" modifiers={[weight(1)]} style={{ typography: 'bodyMedium' }}>
-              {file.name || 'adsız dosya'}
-            </Text>
-            <Text color={colors.outline} style={{ typography: 'labelMedium' }}>
-              {fileSize(file.size)}
-            </Text>
-          </Row>
-        ))}
-        {others.length ? (
-          <Text color={colors.outline} style={{ typography: 'bodySmall' }}>
-            Dosyalar güvenlik için uygulamada açılmaz. Gerekirse webmailden indir.
-          </Text>
-        ) : null}
-      </Column>
+      {content}
     </Surface>
   );
 }

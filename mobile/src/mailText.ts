@@ -24,7 +24,13 @@ export type MailText = {
 const URL = /\bhttps?:\/\/[^\s<>()"']+[^\s<>()"'.,;:!?]/g;
 const SEPARATOR = /^[\s\-_=*.·•~–—+#]{3,}$/;
 const BULLET = /^\s*(?:[-•*·▪●◦]|\d{1,2}[.)])\s+/;
-const QUOTE_START = /(?:wrote|yazdı)\s*:\s*$|^-{2,}\s*(?:Original Message|Orijinal Mesaj|Forwarded message|İletilen mesaj)|^(?:Bu e-?posta mesaj[ıi]|Bu e-?posta ve ekleri|Yasal uyar[ıi]|This (?:e-?mail|message)(?: and any attachments?)? (?:is|are|may)|Disclaimer\b|Confidentiality notice)/i;
+const QUOTE_ATTRIBUTION = /(?:wrote|(?:şunu|şunları)?\s*yazdı)(?:\s*\([^)\n]{1,60}\))?\s*:\s*$/i;
+const QUOTE_START = new RegExp(
+  `${QUOTE_ATTRIBUTION.source}|^-{2,}\\s*(?:Original Message|Orijinal Mesaj|Forwarded message|İletilen mesaj)|^(?:Bu e-?posta mesaj[ıi]|Bu e-?posta ve ekleri|Yasal uyar[ıi]|This (?:e-?mail|message)(?: and any attachments?)? (?:is|are|may)|Disclaimer\\b|Confidentiality notice)`,
+  'i',
+);
+const QUOTE_HEADER_FROM = /^(?:From|Kimden|Gönderen)\s*:/i;
+const QUOTE_HEADER_OTHER = /^(?:To|Kime|Cc|Bilgi|Sent|Date|Tarih|Gönderildi|Gönderilenler|Gönderim Tarihi|Subject|Konu)\s*:/i;
 const TURKISH = /[çğıöşüÇĞİÖŞÜ]/g;
 const ENGLISH_WORDS = /\b(?:the|and|of|to|you|your|we|our|is|are|will|for|dear)\b/gi;
 const GENERIC_CAPTION = /^(?:link|links|bağlantı|bağlantılar|url|adres|web|website|web sitesi)$/i;
@@ -129,15 +135,61 @@ function blocksOf(paragraph: string): Block[] {
   return [{ kind: 'paragraph', text, label }, ...links];
 }
 
+function findQuoteLine(lines: string[]): number {
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    let matched = QUOTE_START.test(trimmed) || /^>/.test(trimmed);
+    if (!matched && QUOTE_HEADER_FROM.test(trimmed)) {
+      let seen = 0;
+      for (let j = i + 1; j < lines.length && seen < 6; j += 1) {
+        const next = lines[j].trim();
+        if (!next) continue;
+        seen += 1;
+        if (QUOTE_HEADER_OTHER.test(next)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) continue;
+
+    // Include a wrapped attribution lead-in line (e.g. "On Mon, ... <a@b>\nwrote:") or preceding divider ("———").
+    let start = i;
+    if (QUOTE_ATTRIBUTION.test(trimmed) && !/<[^>\s]+@[^>\s]+>/.test(trimmed) && start > 0) {
+      const prev = lines[start - 1].trim();
+      if (prev && (/@/.test(prev) || /\b\d{4}\b/.test(prev) || /^On\s/i.test(prev)) && prev.length <= 160) {
+        start -= 1;
+      }
+    }
+    while (start > 0) {
+      const prev = lines[start - 1].trim();
+      if (!prev || SEPARATOR.test(prev)) start -= 1;
+      else break;
+    }
+    // Only split if there is actual non-separator own text before the quote; a pure forward stays visible.
+    const hasOwn = lines.slice(0, start).some((line) => {
+      const t = line.trim();
+      return t.length > 0 && !SEPARATOR.test(t);
+    });
+    if (hasOwn) return start;
+  }
+  return -1;
+}
+
 export function parseMail(body: string): MailText {
   const text = body.replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
-  const paragraphs = text.split(/\n\s*\n/);
+  if (!text) return { main: [], english: [], quoted: [] };
 
-  // Quoted history: from the first "… wrote:" line, or the first run of "> " lines, to the end.
-  let quoteAt = paragraphs.findIndex((p) => p.split('\n').some((line) => QUOTE_START.test(line.trim())) || /^>/.test(p.trim()));
-  if (quoteAt === 0) quoteAt = -1;
-  const own = quoteAt > 0 ? paragraphs.slice(0, quoteAt) : paragraphs;
-  const quoted = quoteAt > 0 ? paragraphs.slice(quoteAt) : [];
+  // Quoted history: from the first attribution ("… wrote:", "… yazdı (date):"), header block ("From:/Kimden:"),
+  // "----- Original Message -----", legal disclaimer, or "> " line to the end.
+  const lines = text.split('\n');
+  const quoteLine = findQuoteLine(lines);
+  const ownText = (quoteLine > 0 ? lines.slice(0, quoteLine).join('\n') : text).trim();
+  const quotedText = quoteLine > 0 ? lines.slice(quoteLine).join('\n').trim() : '';
+
+  const own = ownText ? ownText.split(/\n\s*\n/) : [];
+  const quoted = quotedText ? quotedText.split(/\n\s*\n/) : [];
 
   // Bilingual: Turkish first, then an English copy that opens after a separator or with "Dear …".
   let englishAt = -1;
@@ -155,6 +207,24 @@ export function parseMail(body: string): MailText {
 
   const build = (list: string[]) => markSignature(nameLinks(trimDividers(list.flatMap(blocksOf))));
   return { main: build(turkish), english: build(english), quoted: build(quoted.map((p) => p.replace(/^>\s?/gm, ''))) };
+}
+
+/** One-line snippet of a mail's own words (no quoted history), for collapsed rows in a conversation. */
+export function mailPreview(body: string, limit = 120): string {
+  const { main } = parseMail(body);
+  const collect = (includeSignature: boolean): string[] => {
+    const parts: string[] = [];
+    for (const block of main) {
+      if (block.kind === 'paragraph' && (includeSignature || !block.signature)) parts.push(block.text);
+      else if (block.kind === 'bullets') parts.push(block.items.join(' · '));
+      else if (block.kind === 'link' && parts.length === 0) parts.push(block.name);
+      if (parts.join(' ').length >= limit) break;
+    }
+    return parts;
+  };
+  const parts = collect(false);
+  const flat = (parts.length ? parts : collect(true)).join(' ').replace(/\s+/g, ' ').trim();
+  return flat.length > limit ? `${flat.slice(0, limit - 1).trimEnd()}…` : flat;
 }
 
 function trimDividers(blocks: Block[]): Block[] {

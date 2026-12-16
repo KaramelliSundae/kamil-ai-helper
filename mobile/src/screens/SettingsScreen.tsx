@@ -34,7 +34,9 @@ import { readState } from '../phone/store';
 import { poll } from '../phone/watcher';
 import { connectPhone, forgetPhone } from '../phone/setup';
 import { Choices, Header, Notice, Panel, ShapeIcon, shapes, SectionTitle } from '../ui';
+import { setWallColor, useRoomPrefs } from '../roomPrefs';
 import { UpdatePanel } from '../UpdatePanel';
+import { WallColorPicker } from '../WallColorPicker';
 
 type Props = { connection: Connection | null; onSaved: (connection: Connection | null) => void };
 
@@ -709,6 +711,21 @@ function MailProtocolPanel({ connection }: { connection: Connection }) {
   );
 }
 
+function KamilRoomPanel() {
+  const colors = useMaterialColors();
+  const room = useRoomPrefs();
+  if (!room.clean) return null;
+  return (
+    <Panel>
+      <SectionTitle icon={icons.palette} title="Kamil'in odası" />
+      <Text color={colors.onSurfaceVariant} style={{ typography: 'bodyMedium' }}>
+        Duvar rengini istediğin zaman değiştirebilirsin.
+      </Text>
+      <WallColorPicker value={room.wallColor} onChange={(next) => void setWallColor(next)} />
+    </Panel>
+  );
+}
+
 export function SettingsScreen({ connection, onSaved }: Props) {
   const colors = useMaterialColors();
   const [mode, setMode] = useState<'phone' | 'server'>(connection?.mode ?? 'phone');
@@ -762,6 +779,7 @@ export function SettingsScreen({ connection, onSaved }: Props) {
         )}
       </Panel>
 
+      {connection ? <KamilRoomPanel /> : null}
       {connection ? <SyllabusCheckPanel connection={connection} /> : null}
       {connection ? <SpamFilterPanel connection={connection} /> : null}
       {connection ? <MailProtocolPanel connection={connection} /> : null}

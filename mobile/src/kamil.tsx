@@ -12,8 +12,10 @@ import { Animated, AppState, Easing, Image, Pressable, StyleSheet, Text as RNTex
 import { api, Connection } from './api';
 import { chat } from './chatSession';
 import { timeLeft } from './format';
+import { CLEAN_STAGE, KAMIL_CLEAN, KAMIL_PROPS } from './kamilart/cleanSprites';
 import { CANVAS, KAMIL, STAGE } from './kamilart/sprites';
 import type { Eye, RobotView, Sprite } from './kamilart/sprites';
+import { markRoomCleaned, resolveWallHex, useRoomPrefs } from './roomPrefs';
 import type { GpuState, Upcoming } from './types';
 import { rounded } from './ui';
 
@@ -53,6 +55,8 @@ export type Rig = {
   headTilt: Animated.Value;
   scribble: Animated.Value;
   figOn: Animated.Value;
+  /** 0 to 1 cyclic dance / vibe driver for the penguin shuffle & music bob. */
+  dance: Animated.Value;
   /** The side he has settled on. Only that one moves, so the hidden drawings cost nothing frame by frame. */
   liveView: number;
   liveListeners: Set<(view: number) => void>;
@@ -85,7 +89,7 @@ function makeRig(view = 0): Rig {
   const value = (start = 0) => new Animated.Value(start);
   return {
     view: value(view), flip: value(1), walk: value(), sit: value(), jaw: value(), blink: value(), gazeX: value(), gazeY: value(),
-    idle: value(), typing: value(), armUp: value(), headTilt: value(), scribble: value(), figOn: value(),
+    idle: value(), typing: value(), armUp: value(), headTilt: value(), scribble: value(), figOn: value(), dance: value(),
     liveView: view, liveListeners: new Set(),
   };
 }
@@ -216,8 +220,52 @@ function Pupils({ eyes, rig, k }: { eyes: Eye[]; rig: Rig; k: number }) {
   );
 }
 
+/** Sleek lightweight over-ear headphones that hug Kamil's dome and bob with his head while vibing to music. */
+function HeadphonesOverlay({ k }: { k: number }) {
+  const bandW = 148 * k;
+  const bandH = 112 * k;
+  const cx = CANVAS.ox * k;
+  const topY = 112 * k;
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0, width: CANVAS.w * k, height: CANVAS.h * k }}>
+      <View
+        style={{
+          position: 'absolute',
+          left: cx - bandW / 2,
+          top: topY,
+          width: bandW,
+          height: bandH,
+          borderTopLeftRadius: bandW / 2,
+          borderTopRightRadius: bandW / 2,
+          borderTopWidth: Math.max(4, 11 * k),
+          borderLeftWidth: Math.max(3, 8 * k),
+          borderRightWidth: Math.max(3, 8 * k),
+          borderBottomWidth: 0,
+          borderColor: '#1f283d',
+        }}
+      />
+      {[-1, 1].map((side) => (
+        <View
+          key={side}
+          style={{
+            position: 'absolute',
+            left: cx + side * 66 * k - 14 * k,
+            top: topY + 46 * k,
+            width: 28 * k,
+            height: 46 * k,
+            borderRadius: 11 * k,
+            backgroundColor: '#202a40',
+            borderWidth: Math.max(2, 4 * k),
+            borderColor: '#ee6c4d',
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
 /** The upper head, one finished drawing for each mouth level. A level shows only while the jaw is near it. */
-function Head({ view, rig, k, mood, live }: { view: RobotView; rig: Rig; k: number; mood: Mood; live: boolean }) {
+function Head({ view, rig, k, mood, live, headphones }: { view: RobotView; rig: Rig; k: number; mood: Mood; live: boolean; headphones?: boolean }) {
   const levels = view.head.length;
   const closedEyes = mood === 'asleep';
   const worried = mood === 'worried' && view.worried;
@@ -244,12 +292,15 @@ function Head({ view, rig, k, mood, live }: { view: RobotView; rig: Rig; k: numb
           ) : null}
         </Pivot>
       ))}
+      {headphones ? <HeadphonesOverlay k={k} /> : null}
     </Pivot>
   );
 }
 
+export type HeldProp = 'none' | 'broom' | 'roller';
+
 /** A robot seen from one side. Its parts are stacked so that the nearest is drawn last. */
-const OneView = memo(function OneView({ view, index, rig, k, mood, lying, live }: {
+const OneView = memo(function OneView({ view, index, rig, k, mood, lying, live, waddle, heldProp = 'none', headphones }: {
   view: RobotView;
   index: number;
   rig: Rig;
@@ -257,24 +308,39 @@ const OneView = memo(function OneView({ view, index, rig, k, mood, lying, live }
   mood: Mood;
   lying?: boolean;
   live: boolean;
+  waddle?: boolean;
+  heldProp?: HeldProp;
+  headphones?: boolean;
 }) {
   const unit = CANVAS.unit * k;
   const swing = (amount: number) => (live ? waveDeg(rig.walk, amount) : '0deg');
   const sitStep = rig.sit.interpolate({ inputRange: [0, 0.49, 0.5, 1], outputRange: [0, 0, 1, 1] });
   const standStep = rig.sit.interpolate({ inputRange: [0, 0.49, 0.5, 1], outputRange: [1, 1, 0, 0] });
   const drop = rig.sit.interpolate({ inputRange: [0, 1], outputRange: [0, SIT_DROP * unit] });
-  // Arms work against the legs. While typing they peck in turn; the near one can lift to write on the board.
+  // Arms work against the legs. While typing they peck in turn; the near one can lift to write on the board or wave.
   const tap = (side: number) => (live ? waveDeg(rig.typing, 4 * side) : '0deg');
   const lift = rig.armUp.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '-122deg'] });
   const scribble = live ? waveDeg(rig.scribble, 1, (t) => 6 * sine(t) + 3 * sine(2 * t)) : '0deg';
-  const armA = <Pivot k={k} at={view.pivots.armA} transform={[{ rotate: swing(-20) }]} opacity={view.armAForward ? standStep : 1}><Piece sprite={view.armA} k={k} /></Pivot>;
+  const danceArmA = live ? waveDeg(rig.dance, 26) : '0deg';
+  const danceArmB = live ? waveDeg(rig.dance, -26) : '0deg';
+  const armSwing = waddle ? 26 : 20;
+  const armBSprite =
+    heldProp === 'broom' && index === Y90 ? KAMIL_PROPS.broom90
+      : heldProp === 'broom' && index === Y20 ? KAMIL_PROPS.broom20
+        : heldProp === 'roller' && index === Y135 ? KAMIL_PROPS.roller135
+          : view.armB;
+  const armA = (
+    <Pivot k={k} at={view.pivots.armA} transform={[{ rotate: swing(-armSwing) }, { rotate: danceArmA }]} opacity={view.armAForward ? standStep : 1}>
+      <Piece sprite={view.armA} k={k} />
+    </Pivot>
+  );
   const armB = (
     <Pivot
       k={k}
       at={view.pivots.armB}
-      transform={[{ rotate: swing(20) }, { rotate: lift }, { rotate: scribble }]}
+      transform={[{ rotate: swing(armSwing) }, { rotate: lift }, { rotate: scribble }, { rotate: danceArmB }]}
       opacity={view.figArm ? rig.figOn.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0, 0] }) : view.armBForward ? standStep : 1}>
-      <Piece sprite={view.armB} k={k} />
+      <Piece sprite={armBSprite} k={k} />
     </Pivot>
   );
   // The fig sign, thrust at you again and again.
@@ -299,10 +365,12 @@ const OneView = memo(function OneView({ view, index, rig, k, mood, lying, live }
   const nearArmOverHead = index >= Y55 && index < Y180;
   const nearArmBeforeHead = !nearArmOverHead && index !== Y180;
   // The head lags behind the body at each step, which makes the stiff walk funny.
-  const headLag = live ? waveDeg(rig.walk, -3.5) : '0deg';
+  const headLag = live ? waveDeg(rig.walk, waddle ? -5.5 : -3.5) : '0deg';
   const lean = live ? rig.headTilt.interpolate({ inputRange: [-1, 1], outputRange: ['-8deg', '8deg'] }) : '0deg';
   const breath = live ? waveDeg(rig.idle, 1.1) : '0deg';
   const typeNod = live ? waveDeg(rig.typing, 0.5) : '0deg';
+  const vibeBob = live ? wave(rig.dance, (t) => (headphones ? 0.045 * unit * Math.abs(sine(t)) : 0)) : 0;
+  const vibeTilt = live ? waveDeg(rig.dance, headphones ? 7.5 : 3.0) : '0deg';
   return (
     <Animated.View
       pointerEvents="none"
@@ -322,8 +390,8 @@ const OneView = memo(function OneView({ view, index, rig, k, mood, lying, live }
         {typingArms}
         <Piece sprite={view.body} k={k} />
         {nearArmBeforeHead ? armB : null}
-        <Pivot k={k} at={view.pivots.hinge} transform={[{ rotate: headLag }, { rotate: breath }, { rotate: typeNod }, { rotate: lean }]}>
-          <Head view={view} rig={rig} k={k} mood={mood} live={live} />
+        <Pivot k={k} at={view.pivots.hinge} transform={[{ translateY: vibeBob }, { rotate: headLag }, { rotate: breath }, { rotate: typeNod }, { rotate: lean }, { rotate: vibeTilt }]}>
+          <Head view={view} rig={rig} k={k} mood={mood} live={live} headphones={headphones} />
         </Pivot>
         {nearArmOverHead ? armB : null}
         {figArm}
@@ -333,7 +401,16 @@ const OneView = memo(function OneView({ view, index, rig, k, mood, lying, live }
 });
 
 /** The robot standing on one spot of the canvas; the canvas's ground point is at (0, 0) of its parent. */
-export const RobotBody = memo(function RobotBody({ views, rig, k, mood, lying }: { views: RobotView[]; rig: Rig; k: number; mood: Mood; lying?: boolean }) {
+export const RobotBody = memo(function RobotBody({ views, rig, k, mood, lying, waddle, heldProp = 'none', headphones }: {
+  views: RobotView[];
+  rig: Rig;
+  k: number;
+  mood: Mood;
+  lying?: boolean;
+  waddle?: boolean;
+  heldProp?: HeldProp;
+  headphones?: boolean;
+}) {
   const [liveView, setLiveView] = useState(rig.liveView);
   useEffect(() => {
     rig.liveListeners.add(setLiveView);
@@ -342,11 +419,13 @@ export const RobotBody = memo(function RobotBody({ views, rig, k, mood, lying }:
       rig.liveListeners.delete(setLiveView);
     };
   }, [rig]);
-  // A stiff-legged walk drops the body when the legs are apart, and rocks it from side to side.
+  // Clean Kamil waddles "paytak paytak" like a penguin: wider side-to-side rock and cheerful bouncy steps.
   const unit = CANVAS.unit * k;
   const low = LEG_LENGTH * (1 - Math.cos(STEP_ANGLE * Math.PI / 180)) * unit;
-  const bob = useMemo(() => wave(rig.walk, (t) => low * sine(t) ** 2), [low, rig]);
-  const rock = useMemo(() => waveDeg(rig.walk, 5), [rig]);
+  const bob = useMemo(() => wave(rig.walk, (t) => (waddle ? -0.055 * unit : low) * sine(t) ** 2), [low, rig, unit, waddle]);
+  const rock = useMemo(() => waveDeg(rig.walk, waddle ? 10.5 : 5), [rig, waddle]);
+  const danceRock = useMemo(() => waveDeg(rig.dance, headphones ? 2.5 : 12.5), [headphones, rig]);
+  const danceHop = useMemo(() => wave(rig.dance, (t) => (headphones ? 0 : -0.11 * unit * Math.abs(sine(t)))), [headphones, rig, unit]);
   const hop = useMemo(() => rig.jaw.interpolate({ inputRange: [0, 3], outputRange: [0, -0.03 * unit] }), [rig, unit]);
   return (
     <Animated.View
@@ -354,9 +433,23 @@ export const RobotBody = memo(function RobotBody({ views, rig, k, mood, lying }:
       style={{
         position: 'absolute', left: -CANVAS.ox * k, top: -CANVAS.oy * k, width: CANVAS.w * k, height: CANVAS.h * k,
         transformOrigin: [CANVAS.ox * k, CANVAS.oy * k, 0],
-        transform: [{ scaleX: rig.flip }, { translateY: bob }, { translateY: hop }, { rotate: rock }],
+        transform: [{ scaleX: rig.flip }, { translateY: bob }, { translateY: danceHop }, { translateY: hop }, { rotate: rock }, { rotate: danceRock }],
       } as unknown as AnimatedStyle}>
-      {views.map((view, index) => <OneView key={view.yaw} view={view} index={index} rig={rig} k={k} mood={mood} lying={lying} live={index === liveView} />)}
+      {views.map((view, index) => (
+        <OneView
+          key={view.yaw}
+          view={view}
+          index={index}
+          rig={rig}
+          k={k}
+          mood={mood}
+          lying={lying}
+          live={index === liveView}
+          waddle={waddle}
+          heldProp={heldProp}
+          headphones={headphones}
+        />
+      ))}
     </Animated.View>
   );
 });
@@ -476,9 +569,11 @@ function isAsleep(gpu: GpuState | null | undefined): boolean {
 const GREETING = 'Merhaba patron, kontrol yapmaya hazırım.';
 const TAP_LINE = 'Emredersiniz patron, hemen bakıyorum.';
 const FED_UP_LINE = 'Yav patron, adamı hasta etme. Bak yapıyoruz işte, az sabırlı ol amına koyim.';
-const FED_UP_TAPS = 4;
-const FED_UP_WINDOW_MS = 6000;
+const FED_UP_TAPS = 15;
+const FED_UP_WINDOW_MS = 10000;
 const FED_UP_MS = 5000;
+const UNPAINTED_WALL = '#c4baa8';
+const IDLE_ROUTINE_MS = 26000;
 
 function sleepLine(gpu: GpuState | null | undefined): string {
   const name = gpu?.imageAppName ?? 'görsel uygulaması';
@@ -520,11 +615,13 @@ const ROOM_WIDTH_U = 8;
 const SPOT = {
   bedside: { x: -2.75, z: -1.3 },
   housefront: { x: -2.75, z: 0.25 },
+  window: { x: -2.1, z: -0.35 },
   seat: { x: -0.15, z: 0.05 },
   board: { x: 1.6, z: -0.9 },
 };
 const SCREEN_RECT = { x0: -0.55, x1: 1.05, y0: 1.46, y1: 2.46, z: -1.38 };
 const BOARD_RECT = { x0: 2.3, x1: 3.84, y0: 1.2, y1: 3.0, z: -2.27 };
+const WINDOW_RECT = { x0: -3.28, x1: -1.56, y0: 2.16, y1: 3.68, z: -2.4 };
 
 /** What a guest can do in the room. */
 export type RoomControls = {
@@ -554,19 +651,24 @@ const GUEST_HOLD_MS = 10000;
 const GUEST_HINT_MS = 3000; // from here the door trembles, so a finger on the house knows something is coming
 const SHORT_TAP_MS = 500;
 
+export type CleanTrigger = { id: number; wallColor: string };
+
 /**
- * Kamil's room on the main page, with his house on the left, his computer in the middle and his board on the right.
- * Tapping really checks: he looks at the computer while Canvas and mail are checked, writes the nearest deadlines
- * on the board while this page reloads, then goes back to enter it all. What he says at the end comes from the real
- * result. When the model is off the GPU he goes home to sleep; the door turns to glass only while he sleeps.
+ * Kamil's room on the main page. Upgrading users start in his old room with his house on the left until they
+ * trigger the one-time reward; new installs and post-cleaning users see his bright clean room with a cozy open
+ * bed, a sky window, customizable wall color, and charming idle routines.
  */
-export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, guest }: {
+export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, guest, cleanTrigger, onCleaningChange }: {
   connection: Connection;
   gpu?: GpuState | null;
   upcoming?: Upcoming[];
   onUpdated: () => Promise<unknown>;
   guest?: Guest | null;
+  cleanTrigger?: CleanTrigger | null;
+  onCleaningChange?: (cleaning: boolean) => void;
 }) {
+  const colors = useMaterialColors();
+  const roomPrefs = useRoomPrefs();
   const window = useWindowDimensions();
   const width = window.width - 32;
   const scale = width / ROOM_WIDTH_U; // dp for one unit of the room
@@ -603,6 +705,9 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const doorGlass = useRef(new Animated.Value(0)).current; // 0 solid, 1 see-through
   const screenScroll = useRef(new Animated.Value(0)).current;
   const dream = useRef(new Animated.Value(0)).current;
+  const wipe = useRef(new Animated.Value(0)).current;
+  const paintFade = useRef(new Animated.Value(0)).current;
+  const fxCycle = useRef(new Animated.Value(0)).current;
   const [lying, setLying] = useState(false);
   const [saying, setSaying] = useState('');
   const [bubbleAt, setBubbleAt] = useState<'seat' | 'board' | 'house'>('seat');
@@ -612,12 +717,42 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const [scribbling, setScribbling] = useState(false);
   const [guestTalking, setGuestTalking] = useState(false);
   const [bubbleX, setBubbleX] = useState<number | null>(null);
+  const [cleaning, setCleaning] = useState(false);
+  const [kamilCleanVisual, setKamilCleanVisual] = useState(roomPrefs.clean);
+  const [paintTargetColor, setPaintTargetColor] = useState(roomPrefs.wallColor);
+  const [heldProp, setHeldProp] = useState<HeldProp>('none');
+  const [dancing, setDancing] = useState(false);
+  const [vibing, setVibing] = useState(false);
+  const [steamOn, setSteamOn] = useState(false);
+  const [sparklesOn, setSparklesOn] = useState(false);
+  const [microNap, setMicroNap] = useState(false);
+  const vibingRef = useRef(false);
+  vibingRef.current = vibing;
+  const vibingTappedRef = useRef(false);
+  const microNapRef = useRef(false);
+  microNapRef.current = microNap;
+  const tapAckLine = useRef('');
+  const cleanRef = useRef(roomPrefs.clean);
+  cleanRef.current = roomPrefs.clean;
+  const cleaningRef = useRef(false);
+  cleaningRef.current = cleaning;
+  const lastCleanTriggerId = useRef(0);
+
+  useEffect(() => {
+    if (!cleaningRef.current) {
+      setKamilCleanVisual(roomPrefs.clean);
+      setPaintTargetColor(roomPrefs.wallColor);
+    }
+  }, [roomPrefs.clean, roomPrefs.wallColor]);
+
   useFlap(guestTalking ? '' : saying, rig.jaw);
-  useLife(rig, !lying);
+  useLife(rig, !lying && !microNap);
   useLoop(rig.idle, 2800);
   useLoop(rig.typing, 560, typing);
   useLoop(rig.scribble, 520, scribbling);
+  useLoop(rig.dance, vibing ? 680 : 540, dancing || vibing);
   useLoop(dream, 2600, lying);
+  useLoop(fxCycle, 2200, vibing || steamOn || sparklesOn);
   useRowSteps(screenScroll, screen === 'check', screen !== 'off' && screen !== 'save');
 
   const alive = useRef(true);
@@ -626,7 +761,8 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const flipped = useRef(false);
   const running = useRef(false);
   const checking = useRef(false);
-  const wanted = useRef({ check: false, greet: false, visit: false, sleep: isAsleep(gpu), known: gpu !== undefined });
+  const wanted = useRef({ check: false, greet: false, visit: false, clean: null as string | null, idle: false, sleep: isAsleep(gpu), known: gpu !== undefined });
+  const idleCounter = useRef(0);
   const upcomingNow = useRef(upcoming);
   upcomingNow.current = upcoming;
   const gpuNow = useRef(gpu);
@@ -751,36 +887,245 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     spotNow.current = inside;
     posX.setValue(inside.x);
     posY.setValue(inside.y);
-    await animate(Animated.timing(doorGlass, { toValue: 0, duration: 400, useNativeDriver: true }));
-    await animate(Animated.timing(doorSwing, { toValue: 1, duration: 320, easing: Easing.out(Easing.quad), useNativeDriver: true }));
-    await walkTo(SPOT.housefront, Y20, false);
-    // It swings shut behind him, once he is clear of it.
-    Animated.timing(doorSwing, { toValue: 0, duration: 300, delay: 800, useNativeDriver: true }).start();
+    if (cleanRef.current) {
+      // Cozy open bed: quick stretch before waddling over to the desk.
+      await liftArm(0.75);
+      await PAUSE(240);
+      await liftArm(0);
+      await walkTo(SPOT.housefront, Y20, false);
+    } else {
+      await animate(Animated.timing(doorGlass, { toValue: 0, duration: 400, useNativeDriver: true }));
+      await animate(Animated.timing(doorSwing, { toValue: 1, duration: 320, easing: Easing.out(Easing.quad), useNativeDriver: true }));
+      await walkTo(SPOT.housefront, Y20, false);
+      // It swings shut behind him, once he is clear of it.
+      Animated.timing(doorSwing, { toValue: 0, duration: 300, delay: 800, useNativeDriver: true }).start();
+    }
     await walkTo(SPOT.seat, Y90, false);
     await sitDown();
     await face(Y180);
     where.current = 'seat';
     moving.current -= 1;
-  }, [animate, doorGlass, doorSwing, face, place, posX, posY, rig, sitDown, walkTo]);
+  }, [animate, doorGlass, doorSwing, face, liftArm, place, posX, posY, rig, sitDown, walkTo]);
 
   const goHome = useCallback(async () => {
     moving.current += 1;
     setScreen('off');
     await standUp();
-    // It is open by the time he gets there, so it never swings through him.
-    Animated.timing(doorSwing, { toValue: 1, duration: 300, delay: 800, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
-    await walkTo(SPOT.housefront, Y90, true);
-    await walkTo(SPOT.bedside, Y180, false);
-    await animate(Animated.timing(doorSwing, { toValue: 0, duration: 280, useNativeDriver: true }));
-    // Behind the shut door he lies down, then the door turns to glass.
-    setLying(true);
-    showView(rig, Y90);
-    facing.current = Y90;
-    await PAUSE(200);
-    await animate(Animated.timing(doorGlass, { toValue: 1, duration: 800, useNativeDriver: true }));
+    if (cleanRef.current) {
+      await face(Y20);
+      say('Biraz dinleneyim patron.');
+      await liftArm(0.85);
+      await PAUSE(360);
+      await liftArm(0);
+      say('');
+      await walkTo(SPOT.housefront, Y90, true);
+      await walkTo(SPOT.bedside, Y180, false);
+      setLying(true);
+      showView(rig, Y90);
+      facing.current = Y90;
+      await PAUSE(200);
+    } else {
+      // It is open by the time he gets there, so it never swings through him.
+      Animated.timing(doorSwing, { toValue: 1, duration: 300, delay: 800, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
+      await walkTo(SPOT.housefront, Y90, true);
+      await walkTo(SPOT.bedside, Y180, false);
+      await animate(Animated.timing(doorSwing, { toValue: 0, duration: 280, useNativeDriver: true }));
+      // Behind the shut door he lies down, then the door turns to glass.
+      setLying(true);
+      showView(rig, Y90);
+      facing.current = Y90;
+      await PAUSE(200);
+      await animate(Animated.timing(doorGlass, { toValue: 1, duration: 800, useNativeDriver: true }));
+    }
     where.current = 'bed';
     moving.current -= 1;
-  }, [animate, doorGlass, doorSwing, rig, standUp, walkTo]);
+  }, [animate, doorGlass, doorSwing, face, liftArm, rig, say, standUp, walkTo]);
+
+  /** One-time ~15s upgrade celebration: broom sweep, wall painting, and sparkle transformation. */
+  const performCleaning = useCallback(async (wallColor: string) => {
+    setCleaning(true);
+    onCleaningChange?.(true);
+    setPaintTargetColor(wallColor);
+    setVibing(false);
+    setDancing(false);
+    setSteamOn(false);
+    setMicroNap(false);
+    setSparklesOn(false);
+    wipe.setValue(0);
+    paintFade.setValue(0);
+    try {
+      if (where.current === 'bed' || where.current === 'house') await leaveHouse();
+      if (where.current === 'seat') await standUp();
+      where.current = 'board';
+
+      // Act 1 (~1.6s): Receive the broom
+      await face(Y20);
+      setHeldProp('broom');
+      say('Vay patron, süpürge mi? Hemen başlıyorum!');
+      await hold(1600);
+
+      // Act 2 (~5.8s): Sweep across the room while the clean room wipes in left-to-right
+      say('Şu tozu bi alayım…', 'house');
+      await walkTo(SPOT.window, Y90, true, 1.9);
+      await face(Y90, false);
+      setScribbling(true);
+      const wipeRun = Animated.timing(wipe, { toValue: 1, duration: 5400, easing: Easing.inOut(Easing.quad), useNativeDriver: true });
+      wipeRun.start();
+      await walkTo(SPOT.seat, Y90, false, 1.15);
+      say('Yatak da mis gibi oldu!', 'seat');
+      await walkTo(SPOT.board, Y90, false, 1.15);
+      await hold(700);
+      setScribbling(false);
+
+      // Act 3 (~4.6s): Paint the wall with the roller
+      setHeldProp('roller');
+      await face(Y135, false);
+      await liftArm(0.82);
+      setScribbling(true);
+      say('Şimdi de duvarı boyayalım!', 'board');
+      const paintRun = Animated.timing(paintFade, { toValue: 1, duration: 4000, easing: Easing.inOut(Easing.quad), useNativeDriver: true });
+      paintRun.start();
+      await walkTo(SPOT.seat, Y135, false, 1.15);
+      await walkTo(SPOT.window, Y135, false, 1.25);
+      await hold(550);
+      setScribbling(false);
+      await liftArm(0);
+      setHeldProp('none');
+
+      // Act 4 (~2.8s): Sparkle transform into Clean Kamil + Victory Paytak Dance
+      await walkTo(SPOT.seat, Y90, false, 1.8);
+      await face(Y20, false);
+      setSparklesOn(true);
+      setKamilCleanVisual(true);
+      await markRoomCleaned(wallColor);
+      setDancing(true);
+      say('Pırıl pırıl oldu patron, elinize sağlık!');
+      await hold(2500);
+      setDancing(false);
+      setSparklesOn(false);
+      say('');
+
+      await sitDown();
+      await face(Y180);
+      where.current = 'seat';
+    } finally {
+      setHeldProp('none');
+      setScribbling(false);
+      setDancing(false);
+      setSparklesOn(false);
+      setCleaning(false);
+      onCleaningChange?.(false);
+    }
+  }, [face, hold, leaveHouse, liftArm, onCleaningChange, paintFade, say, sitDown, standUp, walkTo, wipe]);
+
+  /** Charming autonomous idle scenarios once Kamil has his clean room. */
+  const performIdle = useCallback(async () => {
+    if (!cleanRef.current || where.current !== 'seat' || wanted.current.sleep || wanted.current.check || wanted.current.visit) return;
+    const stop = () => !alive.current || wanted.current.check || wanted.current.sleep || wanted.current.visit || !!wanted.current.clean;
+    const hour = new Date().getHours();
+    const kind = idleCounter.current % 5;
+    idleCounter.current += 1;
+
+    if (kind === 0) {
+      // Vibing with headphones: 1st tap doesn't break him out immediately; 2nd tap wakes him with an apology.
+      setTyping(false);
+      await face(Y20);
+      vibingTappedRef.current = false;
+      setVibing(true);
+      say('Hmm-hmm-hmm~ ♪');
+      await hold(2000, stop);
+      if (!stop()) say('');
+      await hold(6500, stop);
+      setVibing(false);
+      vibingTappedRef.current = false;
+      if (!stop()) {
+        say('');
+        await face(Y180);
+        setTyping(true);
+      }
+      return;
+    }
+
+    if (kind === 1) {
+      // Tea/coffee sip break at the desk
+      setTyping(false);
+      await face(Y55);
+      setSteamOn(true);
+      await liftArm(0.42);
+      say('Küçük bir çay molası patron.');
+      await hold(3200, stop);
+      await liftArm(0);
+      setSteamOn(false);
+      say('');
+      if (!stop()) {
+        await face(Y180);
+        setTyping(true);
+      }
+      return;
+    }
+
+    if (kind === 2) {
+      // Window sky-watching
+      await standUp();
+      where.current = 'board';
+      await walkTo(SPOT.window, Y90, true);
+      if (!stop()) {
+        await face(Y135);
+        say(hour >= 20 || hour < 6 ? 'Dışarısı yıldızlı patron.' : hour >= 17 ? 'Gün batımı ne güzel.' : 'Hava bugün güzel gözüküyor.', 'house');
+        await hold(3200, stop);
+        say('');
+      }
+      await walkTo(SPOT.seat, Y90, false);
+      await sitDown();
+      where.current = 'seat';
+      if (!stop()) await face(Y180);
+      return;
+    }
+
+    if (kind === 3) {
+      if (hour >= 22 || hour < 6) {
+        // Late-night desk micro-nap
+        setTyping(false);
+        await face(Y20);
+        setMicroNap(true);
+        await hold(4800, stop);
+        setMicroNap(false);
+        if (!stop()) {
+          await face(Y180);
+          setTyping(true);
+        }
+      } else {
+        // Tuxedo lapel brush
+        await standUp();
+        await face(Y20);
+        await liftArm(0.32);
+        setScribbling(true);
+        say('Pırıl pırıl smokin, göreve hazır.');
+        await hold(2400, stop);
+        setScribbling(false);
+        await liftArm(0);
+        say('');
+        await sitDown();
+        if (!stop()) await face(Y180);
+      }
+      return;
+    }
+
+    // kind === 4: Proud whiteboard admire
+    await standUp();
+    where.current = 'board';
+    await walkTo(SPOT.board, Y90, false);
+    if (!stop()) {
+      await face(Y135);
+      say('Ne güzel yazdım be.', 'board');
+      await hold(2600, stop);
+      say('');
+    }
+    await walkTo(SPOT.seat, Y90, true);
+    await sitDown();
+    where.current = 'seat';
+    if (!stop()) await face(Y180);
+  }, [face, hold, liftArm, say, sitDown, standUp, walkTo]);
 
   const greet = useCallback(async () => {
     if (where.current === 'bed') {
@@ -811,8 +1156,10 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     say('');
     setTyping(false);
     await face(Y20);
-    say(TAP_LINE);
-    await hold(TAP_LINE_MS);
+    const ackLine = tapAckLine.current || TAP_LINE;
+    tapAckLine.current = '';
+    say(ackLine);
+    await hold(ackLine === TAP_LINE ? TAP_LINE_MS : 2100);
     await settle();
     const before = await seenBefore;
     const newest = before.reduce((most, event) => Math.max(most, event.id), 0);
@@ -882,7 +1229,13 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
       : fresh
         ? `Bitti patron, ${fresh} yeni şey var. Bildirimler'e koydum.`
         : 'Bitti patron, yeni bir şey yok. Her şey güncel.');
+    if (cleanRef.current && checked.refreshed) {
+      setDancing(true);
+      if (fresh === 0) setSparklesOn(true);
+    }
     await hold(RESULT_MS, () => wanted.current.check);
+    setDancing(false);
+    setSparklesOn(false);
     await settle();
     say('');
     await face(Y180);
@@ -956,7 +1309,12 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     try {
       while (alive.current) {
         const want = wanted.current;
-        if (want.visit) {
+        if (want.clean) {
+          const targetColor = want.clean;
+          want.clean = null;
+          want.idle = false;
+          await performCleaning(targetColor);
+        } else if (want.visit) {
           want.visit = false;
           if (where.current === 'bed' || where.current === 'house') await leaveHouse();
           moving.current += 1;
@@ -964,6 +1322,7 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
           moving.current -= 1;
         } else if (want.check) {
           want.check = false;
+          want.idle = false;
           checking.current = true;
           await check();
           checking.current = false;
@@ -975,7 +1334,9 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
             showView(rig, Y90);
             facing.current = Y90;
             setScreen('off');
-            await animate(Animated.timing(doorGlass, { toValue: 1, duration: 700, useNativeDriver: true }));
+            if (!cleanRef.current) {
+              await animate(Animated.timing(doorGlass, { toValue: 1, duration: 700, useNativeDriver: true }));
+            }
             where.current = 'bed';
             want.greet = true;
           } else {
@@ -988,6 +1349,9 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
         } else if (want.greet) {
           want.greet = false;
           await greet();
+        } else if (want.idle) {
+          want.idle = false;
+          await performIdle();
         } else {
           break;
         }
@@ -995,7 +1359,7 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     } finally {
       running.current = false;
     }
-  }, [animate, check, doorGlass, goHome, greet, leaveHouse, receiveGuest, rig]);
+  }, [animate, check, doorGlass, goHome, greet, leaveHouse, performCleaning, performIdle, receiveGuest, rig]);
   driveRef.current = () => void drive();
 
   // Opening the app: the first time he comes out of his house; after that he is already at his desk.
@@ -1037,7 +1401,46 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     if (gpu !== undefined) driveRef.current();
   }, [gpu]);
 
+  // One-time reward trigger from TodayScreen
+  useEffect(() => {
+    if (!cleanTrigger || cleanTrigger.id === lastCleanTriggerId.current) return;
+    lastCleanTriggerId.current = cleanTrigger.id;
+    wanted.current.clean = cleanTrigger.wallColor;
+    driveRef.current();
+  }, [cleanTrigger]);
+
+  // Gentle periodic idle routines once Kamil has his clean room
+  useEffect(() => {
+    if (!roomPrefs.clean) return;
+    const ticker = setInterval(() => {
+      if (!running.current && !checking.current && !cleaningRef.current && where.current === 'seat' && !wanted.current.sleep) {
+        wanted.current.idle = true;
+        driveRef.current();
+      }
+    }, IDLE_ROUTINE_MS);
+    return () => clearInterval(ticker);
+  }, [roomPrefs.clean]);
+
   const onTap = useCallback(() => {
+    if (cleaningRef.current) return;
+    if (vibingRef.current) {
+      if (!vibingTappedRef.current) {
+        vibingTappedRef.current = true;
+        say('Hmm-hmm-hmm~ ♪');
+        return;
+      }
+      vibingTappedRef.current = false;
+      tapAckLine.current = 'Pardon patron, kulaklık vardı duymadım! Hemen bakıyorum.';
+      wanted.current.check = true;
+      driveRef.current();
+      return;
+    }
+    if (microNapRef.current) {
+      tapAckLine.current = 'Yok patron, uyumadım, gözlerimi dinlendiriyordum!';
+      wanted.current.check = true;
+      driveRef.current();
+      return;
+    }
     const now = Date.now();
     tapTimes.current = [...tapTimes.current.filter((at) => now - at < FED_UP_WINDOW_MS), now];
     if (tapTimes.current.length >= FED_UP_TAPS && !fedUpRunning.current && !fedUpWanted.current) {
@@ -1049,13 +1452,16 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     if (checking.current) return;
     wanted.current.check = true;
     driveRef.current();
-  }, [fedUp]);
+  }, [fedUp, say]);
 
   const worldX = (x: number) => (x + STAGE.ox / STAGE.unit) * scale;
   const worldY = (y: number, z: number) => (STAGE.oy / STAGE.unit - (y * Math.cos(STAGE.elev) - z * Math.sin(STAGE.elev))) * scale;
   const px = width / STAGE.w;
   const door = STAGE.door;
-  const bedAt = { x: worldX(-1.88), y: worldY(1.0, -1.7) };
+  const showCleanStage = roomPrefs.clean || cleaning;
+  const wallHex = resolveWallHex(cleaning ? paintTargetColor : roomPrefs.wallColor, colors.secondaryContainer);
+  const kamilViews = kamilCleanVisual ? KAMIL_CLEAN : KAMIL;
+  const bedAt = { x: worldX(-1.88), y: worldY(showCleanStage ? 0.96 : 1.0, showCleanStage ? -1.66 : -1.7) };
   const spotFor = { seat: place(SPOT.seat).x, board: place(SPOT.board).x, house: worldX(SPOT.housefront.x) };
   const bubbleWidth = Math.min(width * 0.64, 250);
   const bubbleOver = bubbleX ?? spotFor[bubbleAt];
@@ -1071,47 +1477,106 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const screenRect = useMemo(() => rectOf(SCREEN_RECT), [scale]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const boardRect = useMemo(() => rectOf(BOARD_RECT), [scale]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const windowRect = useMemo(() => rectOf(WINDOW_RECT), [scale]);
+
+  const cleanRoomLayers = (
+    <>
+      <View style={{ position: 'absolute', left: 0, top: 0, width, height, backgroundColor: cleaning ? UNPAINTED_WALL : wallHex }} />
+      {cleaning ? (
+        <Animated.View style={{ position: 'absolute', left: 0, top: 0, width, height, backgroundColor: wallHex, opacity: paintFade }} />
+      ) : null}
+      <Image source={CLEAN_STAGE.shade} fadeDuration={0} style={{ position: 'absolute', left: 0, top: 0, width, height }} />
+      <WindowSky rect={windowRect} />
+      <Image source={CLEAN_STAGE.fg} fadeDuration={0} style={{ position: 'absolute', left: 0, top: 0, width, height }} />
+      {roomPrefs.clean ? (
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            position: 'absolute', ...windowRect, borderWidth: 2, borderColor: 'rgba(255,248,225,0.55)', borderRadius: 4,
+            opacity: tremble.interpolate({ inputRange: [-1, -0.05, 0, 0.05, 1], outputRange: [1, 0.55, 0, 0.55, 1] }),
+            transform: [{ translateX: tremble.interpolate({ inputRange: [-1, 1], outputRange: [-1.8, 1.8] }) }],
+          }}
+        />
+      ) : null}
+    </>
+  );
 
   return (
     <RNHostView modifiers={[size(width, height)]}>
       <Pressable style={styles.host} onPress={onTap} accessibilityRole="button" accessibilityLabel="Kamil: her şeyi kontrol et">
         <View style={{ width, height, borderRadius: 24, overflow: 'hidden', backgroundColor: '#17120e' }}>
-          <Image source={STAGE.src} fadeDuration={0} style={{ position: 'absolute', left: 0, top: 0, width, height }} />
+          {!roomPrefs.clean ? (
+            <Image source={STAGE.src} fadeDuration={0} style={{ position: 'absolute', left: 0, top: 0, width, height }} />
+          ) : null}
+          {showCleanStage ? (
+            cleaning ? (
+              <Animated.View
+                pointerEvents="none"
+                style={{
+                  position: 'absolute', left: 0, top: 0, width, height, overflow: 'hidden',
+                  transform: [{ translateX: wipe.interpolate({ inputRange: [0, 1], outputRange: [-width, 0] }) }],
+                }}>
+                <Animated.View style={{ width, height, transform: [{ translateX: wipe.interpolate({ inputRange: [0, 1], outputRange: [width, 0] }) }] }}>
+                  {cleanRoomLayers}
+                </Animated.View>
+              </Animated.View>
+            ) : (
+              <View pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0, width, height }}>
+                {cleanRoomLayers}
+              </View>
+            )
+          ) : null}
           <ComputerScreen rect={screenRect} mode={screen} scroll={screenScroll} />
           <PlanBoard rect={boardRect} lines={board} />
 
           {/* The robot and his shadow */}
           <Animated.View pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0, width, height, transform: [{ translateX: posX }, { translateY: posY }], opacity: lying ? 0 : 1 }}>
-            <Image source={STAGE.shadow} fadeDuration={0} style={{ position: 'absolute', left: -0.66 * scale, top: -0.17 * scale, width: 1.32 * scale, height: 0.42 * scale, opacity: 0.85 }} />
-            <RobotBody views={KAMIL} rig={rig} k={k} mood={lying ? 'asleep' : 'happy'} />
+            <Image source={STAGE.shadow} fadeDuration={0} style={{ position: 'absolute', left: -0.66 * scale, top: -0.17 * scale, width: 1.32 * scale, height: 0.42 * scale, opacity: kamilCleanVisual ? 0.68 : 0.85 }} />
+            <RobotBody
+              views={kamilViews}
+              rig={rig}
+              k={k}
+              mood={lying || microNap ? 'asleep' : 'happy'}
+              waddle={kamilCleanVisual}
+              heldProp={heldProp}
+              headphones={vibing}
+            />
+            {vibing ? <FloatingNotes cycle={fxCycle} unit={scale} /> : null}
+            {steamOn ? <TeaSteam cycle={fxCycle} unit={scale} /> : null}
+            {sparklesOn ? <VictorySparkles cycle={fxCycle} unit={scale} /> : null}
+            {microNap ? <Sleeping left={0.35 * scale} top={-2.55 * scale} cycle={dream} /> : null}
           </Animated.View>
           {lying ? (
-            // Asleep on the bed, seen through the glass door. He is a little smaller to fit the little house.
+            // Asleep on the bed (open bed in the clean room, or seen through the glass door in the old room).
             <View pointerEvents="none" style={{ position: 'absolute', left: bedAt.x, top: bedAt.y, width, height, transformOrigin: [0, 0, 0], transform: [{ rotate: '-90deg' }, { scale: 0.72 }] }}>
-              <RobotBody views={KAMIL} rig={rig} k={k} mood="asleep" lying />
+              <RobotBody views={kamilViews} rig={rig} k={k} mood="asleep" lying />
             </View>
           ) : null}
 
-          {/* The door is in front of him while he is inside */}
-          <Animated.View
-            pointerEvents="none"
-            style={{
-              position: 'absolute', left: door.x * px, top: door.y * px, width: door.w * px, height: door.h * px,
-              opacity: doorGlass.interpolate({ inputRange: [0, 1], outputRange: [1, 0.16] }),
-              transformOrigin: [0, door.h * px / 2, 0],
-              transform: [
-                { translateX: tremble.interpolate({ inputRange: [-1, 1], outputRange: [-1.6, 1.6] }) },
-                { scaleX: doorSwing.interpolate({ inputRange: [0, 1], outputRange: [1, 0.12] }) },
-              ],
-            } as unknown as AnimatedStyle}>
-            <Image source={door.src} fadeDuration={0} style={{ width: door.w * px, height: door.h * px }} />
-          </Animated.View>
+          {/* The old house door (absent in the clean room, and fades out as the broom sweeps past it) */}
+          {!roomPrefs.clean ? (
+            <Animated.View
+              pointerEvents="none"
+              style={{
+                position: 'absolute', left: door.x * px, top: door.y * px, width: door.w * px, height: door.h * px,
+                opacity: cleaning
+                  ? wipe.interpolate({ inputRange: [0, 0.32, 0.42, 1], outputRange: [1, 1, 0, 0] })
+                  : doorGlass.interpolate({ inputRange: [0, 1], outputRange: [1, 0.16] }),
+                transformOrigin: [0, door.h * px / 2, 0],
+                transform: [
+                  { translateX: tremble.interpolate({ inputRange: [-1, 1], outputRange: [-1.6, 1.6] }) },
+                  { scaleX: doorSwing.interpolate({ inputRange: [0, 1], outputRange: [1, 0.12] }) },
+                ],
+              } as unknown as AnimatedStyle}>
+              <Image source={door.src} fadeDuration={0} style={{ width: door.w * px, height: door.h * px }} />
+            </Animated.View>
+          ) : null}
 
           {lying ? <Sleeping left={worldX(-3.1)} top={worldY(1.6, -1.7)} cycle={dream} /> : null}
           {guest ? <guest.Layer scale={scale} k={k} width={width} height={height} onReady={onGuestReady} /> : null}
-          {guest ? (
-            // The house takes a quick tap like the rest of the room; a hold is the hidden way in. It keeps the finger, so the
-            // page cannot take it away by starting to scroll.
+          {guest && !cleaning ? (
+            // In the clean room, holding the window summons the hidden guest; in the old room, holding the house does.
             <Pressable
               cancelable={false}
               blockNativeResponder
@@ -1122,7 +1587,15 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
                 stopHold();
                 if (held < SHORT_TAP_MS) onTap();
               }}
-              style={{ position: 'absolute', left: 0, top: worldY(3.6, -0.6), width: worldX(-1.55), bottom: 0 }}
+              style={roomPrefs.clean
+                ? {
+                  position: 'absolute',
+                  left: Math.max(0, windowRect.left - 10),
+                  top: Math.max(0, windowRect.top - 10),
+                  width: windowRect.width + 20,
+                  height: windowRect.height + 20,
+                }
+                : { position: 'absolute', left: 0, top: worldY(3.6, -0.6), width: worldX(-1.55), bottom: 0 }}
             />
           ) : null}
 
@@ -1223,6 +1696,97 @@ function Sleeping({ left, top, cycle }: { left: number; top: number; cycle: Anim
   );
 }
 
+/** Lightweight time-of-day sky sitting right behind the clean room's 4-pane window cutout. */
+const WindowSky = memo(function WindowSky({ rect }: { rect: { left: number; top: number; width: number; height: number } }) {
+  const hour = new Date().getHours();
+  const isNight = hour >= 20 || hour < 6;
+  const isSunset = hour >= 17 && hour < 20;
+  const topColor = isNight ? '#1b2642' : isSunset ? '#c97b63' : '#7fb2dc';
+  const lowColor = isNight ? '#2a395c' : isSunset ? '#e9b27c' : '#cde4f5';
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', ...rect, overflow: 'hidden', backgroundColor: topColor }}>
+      <View style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '48%', backgroundColor: lowColor }} />
+      {isNight ? (
+        <>
+          <View style={{ position: 'absolute', right: '20%', top: '16%', width: 10, height: 10, borderRadius: 5, backgroundColor: '#f8efc4' }} />
+          <View style={{ position: 'absolute', left: '22%', top: '24%', width: 2.5, height: 2.5, borderRadius: 2, backgroundColor: '#fffbe6' }} />
+          <View style={{ position: 'absolute', left: '46%', top: '18%', width: 2, height: 2, borderRadius: 2, backgroundColor: '#fffbe6' }} />
+          <View style={{ position: 'absolute', left: '34%', top: '42%', width: 2, height: 2, borderRadius: 2, backgroundColor: '#e6f0ff' }} />
+        </>
+      ) : (
+        <>
+          <View style={{ position: 'absolute', right: '18%', top: '14%', width: 12, height: 12, borderRadius: 6, backgroundColor: isSunset ? '#ffd699' : '#fff3bd', opacity: 0.92 }} />
+          <View style={{ position: 'absolute', left: '14%', top: '34%', width: 24, height: 8, borderRadius: 5, backgroundColor: 'rgba(255,255,255,0.68)' }} />
+          <View style={{ position: 'absolute', left: '48%', top: '26%', width: 18, height: 6, borderRadius: 4, backgroundColor: 'rgba(255,255,255,0.55)' }} />
+        </>
+      )}
+    </View>
+  );
+});
+
+function FloatingNotes({ cycle, unit }: { cycle: Animated.Value; unit: number }) {
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0.48 * unit, top: -2.45 * unit }}>
+      {['♪', '♫', '♪'].map((note, index) => {
+        const phase = index * 0.3;
+        return (
+          <Animated.Text
+            key={index}
+            style={{
+              position: 'absolute', left: index * 10, fontSize: 13 + (index % 2) * 2, fontWeight: '800', color: '#ffe082',
+              opacity: cycle.interpolate({ inputRange: [0, phase, Math.min(phase + 0.32, 0.98), 1], outputRange: [0, 0, 1, 0] }),
+              transform: [{ translateY: cycle.interpolate({ inputRange: [0, 1], outputRange: [6, -22 - index * 5] }) }],
+            }}>
+            {note}
+          </Animated.Text>
+        );
+      })}
+    </View>
+  );
+}
+
+function TeaSteam({ cycle, unit }: { cycle: Animated.Value; unit: number }) {
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0.56 * unit, top: -1.65 * unit }}>
+      {[0, 0.45].map((phase, index) => (
+        <Animated.Text
+          key={phase}
+          style={{
+            position: 'absolute', left: index * 7, fontSize: 12, fontWeight: '700', color: 'rgba(255,248,236,0.85)',
+            opacity: cycle.interpolate({ inputRange: [0, phase, Math.min(phase + 0.35, 0.98), 1], outputRange: [0, 0, 0.9, 0] }),
+            transform: [{ translateY: cycle.interpolate({ inputRange: [0, 1], outputRange: [4, -18] }) }],
+          }}>
+          ~
+        </Animated.Text>
+      ))}
+    </View>
+  );
+}
+
+function VictorySparkles({ cycle, unit }: { cycle: Animated.Value; unit: number }) {
+  const spots = [
+    { x: -0.78 * unit, y: -2.45 * unit, delay: 0 },
+    { x: 0.72 * unit, y: -2.35 * unit, delay: 0.22 },
+    { x: -0.58 * unit, y: -1.45 * unit, delay: 0.44 },
+    { x: 0.68 * unit, y: -1.55 * unit, delay: 0.62 },
+  ];
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0 }}>
+      {spots.map((spot, index) => (
+        <Animated.Text
+          key={index}
+          style={{
+            position: 'absolute', left: spot.x, top: spot.y, fontSize: 14, fontWeight: '800', color: '#ffe57f',
+            opacity: cycle.interpolate({ inputRange: [0, spot.delay, Math.min(spot.delay + 0.25, 0.96), 1], outputRange: [0, 0, 1, 0] }),
+            transform: [{ scale: cycle.interpolate({ inputRange: [0, spot.delay, Math.min(spot.delay + 0.25, 0.96), 1], outputRange: [0.5, 0.5, 1.25, 0.5] }) }],
+          }}>
+          ✦
+        </Animated.Text>
+      ))}
+    </View>
+  );
+}
+
 // Kamil in the chat
 
 const CHAT_LINE = 'Buyurun patron, sizi dinliyorum.';
@@ -1249,6 +1813,7 @@ function KamilStrip({ width, height, rig, posX, line, bubbleLeft, opacity = 1, g
   /** What he holds or what appears over him. The ground point he stands on is at (0, 0) of it. */
   props?: (unit: number) => React.ReactNode;
 }) {
+  const roomPrefs = useRoomPrefs();
   const k = height / (2.95 * CANVAS.unit);
   const unit = CANVAS.unit * k;
   useFlap(line, rig.jaw);
@@ -1259,7 +1824,7 @@ function KamilStrip({ width, height, rig, posX, line, bubbleLeft, opacity = 1, g
       <Animated.View
         style={{ position: 'absolute', left: 0, top: height - 0.08 * unit, width, height, opacity, transform: [{ translateX: posX }] }}>
         <Image source={STAGE.shadow} fadeDuration={0} style={{ position: 'absolute', left: -0.66 * unit, top: -0.17 * unit, width: 1.32 * unit, height: 0.42 * unit, opacity: 0.6 }} />
-        <RobotBody views={KAMIL} rig={rig} k={k} mood="happy" />
+        <RobotBody views={roomPrefs.clean ? KAMIL_CLEAN : KAMIL} rig={rig} k={k} mood="happy" waddle={roomPrefs.clean} />
         {props?.(unit)}
       </Animated.View>
       {line ? (

@@ -7,6 +7,7 @@ import {
   IconButton,
   LazyColumn,
   LoadingIndicator,
+  ModalBottomSheet,
   Row,
   Surface,
   Text,
@@ -22,9 +23,11 @@ import { api, Connection, Exam, GpuState, Upcoming } from '../api';
 import { courseIcon } from '../courseIcon';
 import { DetailSheet } from '../DetailSheet';
 import { ConfirmDialog } from '../ConfirmDialog';
-import { TodayKamil } from '../kamil';
+import { CleanTrigger, TodayKamil } from '../kamil';
 import { guest } from '../husamettin';
+import { useRoomPrefs } from '../roomPrefs';
 import { ServerStatus } from '../ServerStatus';
+import { WallColorPicker } from '../WallColorPicker';
 import { daysUntil, examOrder, formatDate, isSoon, longDate, shortDay, timeLeft } from '../format';
 import { icons } from '../icons';
 import { Choices, Header, Notice, Panel, rounded, ShapeIcon, shapes, Refreshable } from '../ui';
@@ -211,6 +214,7 @@ export function TodayScreen({ connection, onOpenDrafts }: {
   onOpenDrafts: () => void;
 }) {
   const colors = useMaterialColors();
+  const room = useRoomPrefs();
   const load = useCallback(() => api.today(connection), [connection]);
   const { data, setData, error, refreshing, refresh } = useLoad(load);
   const [open, setOpen] = useState<Upcoming | null>(null);
@@ -218,6 +222,10 @@ export function TodayScreen({ connection, onOpenDrafts }: {
   const [tab, setTab] = useState<'work' | 'exams'>('work');
   const [openExam, setOpenExam] = useState<Exam | null>(null);
   const [removing, setRemoving] = useState<{ key: string; title: string } | null>(null);
+  const [rewardOpen, setRewardOpen] = useState(false);
+  const [pendingWall, setPendingWall] = useState(room.wallColor);
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanTrigger, setCleanTrigger] = useState<CleanTrigger | null>(null);
   const now = Date.now();
   const tasksEnabled = !!data?.tasksEnabled;
 
@@ -325,7 +333,35 @@ export function TodayScreen({ connection, onOpenDrafts }: {
         <Header title="Bugün" subtitle={longDate(now)} />
         {error ? <Notice tone="error">{error}</Notice> : null}
         {taskError ? <Notice tone="error">{taskError}</Notice> : null}
-        <TodayKamil connection={connection} gpu={data?.gpu} upcoming={data?.upcoming} onUpdated={refresh} guest={guest} />
+        <TodayKamil
+          connection={connection}
+          gpu={data?.gpu}
+          upcoming={data?.upcoming}
+          onUpdated={refresh}
+          guest={guest}
+          cleanTrigger={cleanTrigger}
+          onCleaningChange={setCleaning}
+        />
+        {!room.clean && !cleaning ? (
+          <Panel color={colors.tertiaryContainer}>
+            <Text color={colors.onTertiaryContainer} style={{ typography: 'titleMedium', fontWeight: '700' }}>
+              Kamil'i ödüllendir
+            </Text>
+            <Text color={colors.onTertiaryContainer} style={{ typography: 'bodyMedium' }}>
+              Kamil bugüne kadar hep yardımcı oldu. Ona bir süpürge ve duvar boyası verip odasını yenileyebilirsin — tek seferlik bir sürpriz.
+            </Text>
+            <Row horizontalArrangement={{ spacedBy: 8 }} verticalAlignment="center">
+              <Button
+                onClick={() => {
+                  setPendingWall(room.wallColor);
+                  setRewardOpen(true);
+                }}>
+                <Text>Ödüllendir</Text>
+              </Button>
+            </Row>
+          </Panel>
+        ) : null}
+        {cleaning ? <Notice>Kamil odasını süpürüp duvarı boyuyor…</Notice> : null}
         {data ? <Summary upcoming={data.upcoming} gpu={data.gpu} now={now} /> : null}
         <UpdatePanel connection={connection} onlyWhenAvailable />
         {(data?.tasksOutdated ?? []).map((task) => (
@@ -402,6 +438,31 @@ export function TodayScreen({ connection, onOpenDrafts }: {
           </Notice>
         ) : null}
       </LazyColumn>
+      {rewardOpen ? (
+        <ModalBottomSheet onDismissRequest={() => setRewardOpen(false)}>
+          <Column modifiers={[fillMaxWidth(), padding(20, 8, 20, 28)]} verticalArrangement={{ spacedBy: 14 }}>
+            <Text color={colors.onSurface} style={{ typography: 'titleLarge', fontWeight: '700' }}>
+              Kamil'e süpürge ve boya ver
+            </Text>
+            <Text color={colors.onSurfaceVariant} style={{ typography: 'bodyMedium' }}>
+              Duvar rengini seç, sonra süpürgeyi Kamil'e ver. Odasını temizleyip yeni yatağı ve penceresiyle pırıl pırıl hale getirecek. Rengi istediğin zaman Ayarlar'dan değiştirebilirsin.
+            </Text>
+            <WallColorPicker value={pendingWall} onChange={setPendingWall} />
+            <Row horizontalArrangement={{ spacedBy: 10 }} verticalAlignment="center">
+              <Button
+                onClick={() => {
+                  setRewardOpen(false);
+                  setCleanTrigger({ id: Date.now(), wallColor: pendingWall });
+                }}>
+                <Text>Süpürge ve boyayı ver</Text>
+              </Button>
+              <TextButton onClick={() => setRewardOpen(false)}>
+                <Text>Şimdilik değil</Text>
+              </TextButton>
+            </Row>
+          </Column>
+        </ModalBottomSheet>
+      ) : null}
       {removing ? (
         <ConfirmDialog
           title="Google Tasks'tan çıkarılsın mı?"

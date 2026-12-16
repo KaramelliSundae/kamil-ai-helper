@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "AI Ders",
+    "name": "Kamil",
     "slug": "ai-ders",
-    "version": "0.2.20",
+    "version": "0.3.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",

@@ -20,6 +20,7 @@ import { api, Connection, loadConnection } from './src/api';
 import { checkEvents, startBackgroundChecks } from './src/background';
 import { setAppConfig } from './src/config';
 import { icons } from './src/icons';
+import { initRoomPrefs } from './src/roomPrefs';
 import { ChatScreen } from './src/screens/ChatScreen';
 import { DraftsScreen } from './src/screens/DraftsScreen';
 import { EventsScreen } from './src/screens/EventsScreen';
@@ -69,7 +70,8 @@ function Shell() {
 
   useEffect(() => {
     loadConnection()
-      .then((saved) => {
+      .then(async (saved) => {
+        await initRoomPrefs(!!saved);
         setConnection(saved);
         if (!saved) setTab('settings');
       })

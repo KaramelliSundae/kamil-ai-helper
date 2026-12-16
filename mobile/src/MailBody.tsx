@@ -23,6 +23,7 @@ import { rounded } from './ui';
  * open only when tapped, always show where they really go, and ask first when that is outside the school.
  */
 export function MailBody({ body, spamReasons }: { body: string; spamReasons?: string[] }) {
+  const colors = useMaterialColors();
   const parsed = useMemo(() => parseMail(body), [body]);
   const [english, setEnglish] = useState(false);
   const [quoted, setQuoted] = useState(false);
@@ -48,10 +49,26 @@ export function MailBody({ body, spamReasons }: { body: string; spamReasons?: st
       ) : null}
       {english ? <Blocks blocks={parsed.english} onLink={open} /> : null}
       {parsed.quoted.length ? (
-        <Toggle open={quoted} onToggle={() => setQuoted(!quoted)} icon={icons.arrowDown}
-          label={quoted ? 'Önceki mesajları gizle' : 'Önceki mesajları göster'} />
+        <Surface color={colors.surfaceContainerHigh} shape={rounded(12)} onClick={() => setQuoted(!quoted)}>
+          <Row modifiers={[padding(12, 4, 12, 4)]} horizontalArrangement={{ spacedBy: 6 }} verticalAlignment="center">
+            <Text color={colors.onSurfaceVariant} style={{ typography: 'labelLarge', fontWeight: '700', letterSpacing: 2 }}>
+              •••
+            </Text>
+            {quoted ? (
+              <Text color={colors.onSurfaceVariant} style={{ typography: 'labelSmall' }}>
+                Alıntıyı gizle
+              </Text>
+            ) : null}
+          </Row>
+        </Surface>
       ) : null}
-      {quoted ? <Blocks blocks={parsed.quoted} onLink={open} muted /> : null}
+      {quoted ? (
+        <Surface color={colors.surfaceContainer} shape={rounded(16)} modifiers={[fillMaxWidth()]}>
+          <Column modifiers={[paddingAll(14)]} verticalArrangement={{ spacedBy: 10 }}>
+            <Blocks blocks={parsed.quoted} onLink={open} muted />
+          </Column>
+        </Surface>
+      ) : null}
       {asking ? <LinkDialog target={asking} onClose={() => setAsking(null)} /> : null}
     </Column>
   );
