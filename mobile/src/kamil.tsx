@@ -575,16 +575,31 @@ const FED_UP_MS = 5000;
 const UNPAINTED_WALL = '#c4baa8';
 const IDLE_ROUTINE_MS = 13000;
 
-type LaunchScene = 'greet' | 'headphones' | 'nap' | 'window';
+type LaunchScene = 'greet' | 'headphones' | 'tea' | 'nap' | 'window';
+let lastLaunchScene: LaunchScene | null = null;
+
+function windowSelfLine(hour: number): string {
+  if (hour >= 20 || hour < 6) return 'Yıldızlar ne güzel parlıyor…';
+  if (hour >= 17) return 'Gün batımı ne güzel olmuş ya…';
+  const lines = ['Hava bugün ne güzel ya…', 'Şu bulutlar pamuk gibi…', 'Dışarısı mis gibi görünüyor…'];
+  return lines[Math.floor(Math.random() * lines.length)];
+}
 
 function pickLaunchScene(): LaunchScene {
-  const roll = Math.random();
-  if (roll < 0.28) return 'headphones';
-  if (roll < 0.46) {
-    const hour = new Date().getHours();
-    return hour >= 22 || hour < 6 ? 'nap' : 'window';
-  }
-  return 'greet';
+  const hour = new Date().getHours();
+  const night = hour >= 22 || hour < 6;
+  const pick = (): LaunchScene => {
+    const roll = Math.random();
+    if (roll < 0.24) return 'headphones';
+    if (roll < 0.42) return 'tea';
+    if (roll < 0.58) return 'window';
+    if (night && roll < 0.70) return 'nap';
+    return 'greet';
+  };
+  let next = pick();
+  if (next === lastLaunchScene && next !== 'greet') next = pick();
+  lastLaunchScene = next;
+  return next;
 }
 
 function sleepLine(gpu: GpuState | null | undefined): string {
@@ -744,6 +759,7 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const microNapRef = useRef(false);
   microNapRef.current = microNap;
   const windowDaydreamRef = useRef(false);
+  const teaBreakRef = useRef(false);
   const initialOpen = useRef(true);
   const tapAckLine = useRef('');
   const cleanRef = useRef(roomPrefs.clean);
@@ -1041,27 +1057,60 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     }
   }, [face, hold, leaveHouse, liftArm, onCleaningChange, paintFade, say, sitDown, standUp, walkTo, wipe]);
 
-  /** Runs an unaware launch scene (headphones vibing, late-night micro-nap, or window daydreaming) on app open. */
+  /** Runs an unaware or mid-moment launch scene (headphones back-turned, tea sip, window monologue, or night micro-nap). */
   const performLaunch = useCallback(async (scene: LaunchScene) => {
     if (!cleanRef.current || wanted.current.sleep || wanted.current.check || wanted.current.visit || wanted.current.clean) return;
     const stop = () => !alive.current || wanted.current.check || wanted.current.sleep || wanted.current.visit || !!wanted.current.clean;
+    const hour = new Date().getHours();
 
     if (scene === 'headphones') {
+      // Back turned (Y180) at the desk with headphones on: 1st tap hums without turning, 2nd tap turns & apologizes.
       setTyping(false);
       if (where.current !== 'seat') {
         await walkTo(SPOT.seat, Y90, false);
         await sitDown();
         where.current = 'seat';
       }
-      await face(Y20);
+      await face(Y180);
       vibingTappedRef.current = false;
       setVibing(true);
       await hold(11500, stop);
       setVibing(false);
       vibingTappedRef.current = false;
       if (!stop()) {
+        await face(Y20);
         say('Aa patron, kulaklık vardı duymadım! Kontrol yapmaya hazırım.');
         await hold(3400, stop);
+        say('');
+        if (!stop()) {
+          await face(Y180);
+          setTyping(true);
+        }
+      }
+      return;
+    }
+
+    if (scene === 'tea') {
+      // Caught mid-tea break at the desk holding a steaming cup, murmuring to himself before spotting the boss.
+      setTyping(false);
+      if (where.current !== 'seat') {
+        await walkTo(SPOT.seat, Y90, false);
+        await sitDown();
+        where.current = 'seat';
+      }
+      teaBreakRef.current = true;
+      await face(Y55);
+      setSteamOn(true);
+      await liftArm(0.45);
+      say('Ohhh, çayım tam kıvamında…');
+      await hold(4200, stop);
+      await liftArm(0);
+      setSteamOn(false);
+      teaBreakRef.current = false;
+      if (!stop()) {
+        await face(Y20);
+        say('Merhaba patron, küçük bir çay molasındaydım. Kontrol yapmaya hazırım.');
+        await hold(3600, stop);
         say('');
         if (!stop()) {
           await face(Y180);
@@ -1102,9 +1151,11 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
         await walkTo(SPOT.window, Y90, true);
       }
       await face(Y135);
-      await hold(7200, stop);
+      say(windowSelfLine(hour), 'house');
+      await hold(6800, stop);
       windowDaydreamRef.current = false;
       if (!stop()) {
+        say('');
         await walkTo(SPOT.seat, Y90, false);
         await sitDown();
         where.current = 'seat';
@@ -1122,7 +1173,7 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
 
     // Default aware open: sitting at desk with back turned, turns around to greet the boss.
     wanted.current.greet = true;
-  }, [face, hold, say, sitDown, standUp, walkTo]);
+  }, [face, hold, liftArm, say, sitDown, standUp, walkTo]);
 
   /** Charming autonomous idle scenarios once Kamil has his clean room. */
   const performIdle = useCallback(async () => {
@@ -1134,35 +1185,33 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     lastIdleKind.current = kind;
 
     if (kind === 0) {
-      // Vibing with headphones: 1st tap doesn't break him out immediately; 2nd tap wakes him with an apology.
+      // Vibing with headphones (back turned at desk): 1st tap hums, 2nd tap turns & apologizes.
       setTyping(false);
-      await face(Y20);
+      await face(Y180);
       vibingTappedRef.current = false;
       setVibing(true);
-      say('Hmm-hmm-hmm~ ♪');
-      await hold(2000, stop);
-      if (!stop()) say('');
-      await hold(6500, stop);
+      await hold(8500, stop);
       setVibing(false);
       vibingTappedRef.current = false;
       if (!stop()) {
         say('');
-        await face(Y180);
         setTyping(true);
       }
       return;
     }
 
     if (kind === 1) {
-      // Tea/coffee sip break at the desk
+      // Tea/coffee sip break at the desk with visible steaming cup
       setTyping(false);
+      teaBreakRef.current = true;
       await face(Y55);
       setSteamOn(true);
-      await liftArm(0.42);
+      await liftArm(0.45);
       say('Küçük bir çay molası patron.');
-      await hold(3200, stop);
+      await hold(3600, stop);
       await liftArm(0);
       setSteamOn(false);
+      teaBreakRef.current = false;
       say('');
       if (!stop()) {
         await face(Y180);
@@ -1172,20 +1221,24 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     }
 
     if (kind === 2) {
-      // Window sky-watching
+      // Window sky-watching with self-dialogue
       await standUp();
-      where.current = 'board';
+      where.current = 'window';
+      windowDaydreamRef.current = true;
       await walkTo(SPOT.window, Y90, true);
       if (!stop()) {
         await face(Y135);
-        say(hour >= 20 || hour < 6 ? 'Dışarısı yıldızlı patron.' : hour >= 17 ? 'Gün batımı ne güzel.' : 'Hava bugün güzel gözüküyor.', 'house');
-        await hold(3200, stop);
+        say(windowSelfLine(hour), 'house');
+        await hold(3800, stop);
         say('');
       }
-      await walkTo(SPOT.seat, Y90, false);
-      await sitDown();
-      where.current = 'seat';
-      if (!stop()) await face(Y180);
+      windowDaydreamRef.current = false;
+      if (!stop()) {
+        await walkTo(SPOT.seat, Y90, false);
+        await sitDown();
+        where.current = 'seat';
+        await face(Y180);
+      }
       return;
     }
 
@@ -1459,7 +1512,9 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
           want.launch = null;
           setVibing(false);
           setMicroNap(false);
+          setSteamOn(false);
           windowDaydreamRef.current = false;
+          teaBreakRef.current = false;
           if (where.current === 'house' || initialOpen.current) {
             // He is already asleep when the app opens: place him straight in bed without walking there.
             initialOpen.current = false;
@@ -1547,11 +1602,18 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
           posY.setValue(atSeat.y);
           setScreen('mail');
           if (scene === 'headphones') {
-            showView(rig, Y20);
-            facing.current = Y20;
+            showView(rig, Y180);
+            facing.current = Y180;
             setTyping(false);
             setVibing(true);
             wanted.current.launch = 'headphones';
+          } else if (scene === 'tea') {
+            showView(rig, Y55);
+            facing.current = Y55;
+            setTyping(false);
+            setSteamOn(true);
+            teaBreakRef.current = true;
+            wanted.current.launch = 'tea';
           } else if (scene === 'nap') {
             showView(rig, Y20);
             facing.current = Y20;
@@ -1572,10 +1634,10 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     const started = setTimeout(() => driveRef.current(), wanted.current.known ? 250 : 900);
     const appState = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        if (vibingRef.current || microNapRef.current || windowDaydreamRef.current) return;
+        if (vibingRef.current || microNapRef.current || windowDaydreamRef.current || teaBreakRef.current) return;
         if (cleanRef.current && !running.current && !checking.current && !cleaningRef.current && where.current === 'seat' && !wanted.current.sleep) {
           const scene = pickLaunchScene();
-          if (scene === 'headphones' || scene === 'nap') {
+          if (scene === 'headphones' || scene === 'tea' || scene === 'nap') {
             wanted.current.launch = scene;
             driveRef.current();
             return;
@@ -1642,6 +1704,13 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     if (windowDaydreamRef.current) {
       windowDaydreamRef.current = false;
       tapAckLine.current = 'Aa patron gelmişsiniz, pencereden dalmışım! Hemen bakıyorum.';
+      wanted.current.check = true;
+      driveRef.current();
+      return;
+    }
+    if (teaBreakRef.current) {
+      teaBreakRef.current = false;
+      tapAckLine.current = 'Hemen bırakıyorum patron, bakıyorum!';
       wanted.current.check = true;
       driveRef.current();
       return;
@@ -1951,19 +2020,54 @@ function FloatingNotes({ cycle, unit }: { cycle: Animated.Value; unit: number })
 }
 
 function TeaSteam({ cycle, unit }: { cycle: Animated.Value; unit: number }) {
+  const cupW = 0.30 * unit;
+  const cupH = 0.32 * unit;
   return (
-    <View pointerEvents="none" style={{ position: 'absolute', left: 0.56 * unit, top: -1.65 * unit }}>
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0.44 * unit, top: -1.68 * unit }}>
+      {/* Rising steam wisps above the mug */}
       {[0, 0.45].map((phase, index) => (
         <Animated.Text
           key={phase}
           style={{
-            position: 'absolute', left: index * 7, fontSize: 12, fontWeight: '700', color: 'rgba(255,248,236,0.85)',
-            opacity: cycle.interpolate({ inputRange: [0, phase, Math.min(phase + 0.35, 0.98), 1], outputRange: [0, 0, 0.9, 0] }),
-            transform: [{ translateY: cycle.interpolate({ inputRange: [0, 1], outputRange: [4, -18] }) }],
+            position: 'absolute', left: index * 8 + 2, top: -0.18 * unit, fontSize: 13, fontWeight: '700', color: 'rgba(255,250,240,0.92)',
+            opacity: cycle.interpolate({ inputRange: [0, phase, Math.min(phase + 0.35, 0.98), 1], outputRange: [0, 0, 0.95, 0] }),
+            transform: [{ translateY: cycle.interpolate({ inputRange: [0, 1], outputRange: [6, -18] }) }],
           }}>
           ~
         </Animated.Text>
       ))}
+      {/* Warm ceramic mug with dark amber tea rim and side handle */}
+      <View
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: 0.16 * unit,
+          width: cupW,
+          height: cupH,
+          borderRadius: 0.06 * unit,
+          borderTopLeftRadius: 0.03 * unit,
+          borderTopRightRadius: 0.03 * unit,
+          backgroundColor: '#c9763c',
+          borderWidth: 1.5,
+          borderColor: '#7a4019',
+          overflow: 'hidden',
+        }}>
+        <View style={{ width: '100%', height: 0.07 * unit, backgroundColor: '#5c260e' }} />
+      </View>
+      <View
+        style={{
+          position: 'absolute',
+          left: cupW - 2,
+          top: 0.22 * unit,
+          width: 0.11 * unit,
+          height: 0.18 * unit,
+          borderTopRightRadius: 0.09 * unit,
+          borderBottomRightRadius: 0.09 * unit,
+          borderWidth: 2,
+          borderLeftWidth: 0,
+          borderColor: '#9e5624',
+        }}
+      />
     </View>
   );
 }
