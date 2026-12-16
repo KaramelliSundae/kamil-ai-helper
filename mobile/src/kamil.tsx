@@ -573,7 +573,19 @@ const FED_UP_TAPS = 15;
 const FED_UP_WINDOW_MS = 10000;
 const FED_UP_MS = 5000;
 const UNPAINTED_WALL = '#c4baa8';
-const IDLE_ROUTINE_MS = 26000;
+const IDLE_ROUTINE_MS = 13000;
+
+type LaunchScene = 'greet' | 'headphones' | 'nap' | 'window';
+
+function pickLaunchScene(): LaunchScene {
+  const roll = Math.random();
+  if (roll < 0.28) return 'headphones';
+  if (roll < 0.46) {
+    const hour = new Date().getHours();
+    return hour >= 22 || hour < 6 ? 'nap' : 'window';
+  }
+  return 'greet';
+}
 
 function sleepLine(gpu: GpuState | null | undefined): string {
   const name = gpu?.imageAppName ?? 'görsel uygulaması';
@@ -731,6 +743,8 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const vibingTappedRef = useRef(false);
   const microNapRef = useRef(false);
   microNapRef.current = microNap;
+  const windowDaydreamRef = useRef(false);
+  const initialOpen = useRef(true);
   const tapAckLine = useRef('');
   const cleanRef = useRef(roomPrefs.clean);
   cleanRef.current = roomPrefs.clean;
@@ -756,13 +770,22 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   useRowSteps(screenScroll, screen === 'check', screen !== 'off' && screen !== 'save');
 
   const alive = useRef(true);
-  const where = useRef<'house' | 'bed' | 'seat' | 'board'>('seat');
+  const where = useRef<'house' | 'bed' | 'seat' | 'board' | 'window'>('seat');
   const facing = useRef(Y180);
   const flipped = useRef(false);
   const running = useRef(false);
   const checking = useRef(false);
-  const wanted = useRef({ check: false, greet: false, visit: false, clean: null as string | null, idle: false, sleep: isAsleep(gpu), known: gpu !== undefined });
-  const idleCounter = useRef(0);
+  const wanted = useRef({
+    check: false,
+    greet: false,
+    visit: false,
+    clean: null as string | null,
+    launch: null as LaunchScene | null,
+    idle: false,
+    sleep: isAsleep(gpu),
+    known: gpu !== undefined,
+  });
+  const lastIdleKind = useRef(-1);
   const upcomingNow = useRef(upcoming);
   upcomingNow.current = upcoming;
   const gpuNow = useRef(gpu);
@@ -910,7 +933,7 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
   const goHome = useCallback(async () => {
     moving.current += 1;
     setScreen('off');
-    await standUp();
+    if (where.current === 'seat') await standUp();
     if (cleanRef.current) {
       await face(Y20);
       say('Biraz dinleneyim patron.');
@@ -1018,13 +1041,97 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     }
   }, [face, hold, leaveHouse, liftArm, onCleaningChange, paintFade, say, sitDown, standUp, walkTo, wipe]);
 
+  /** Runs an unaware launch scene (headphones vibing, late-night micro-nap, or window daydreaming) on app open. */
+  const performLaunch = useCallback(async (scene: LaunchScene) => {
+    if (!cleanRef.current || wanted.current.sleep || wanted.current.check || wanted.current.visit || wanted.current.clean) return;
+    const stop = () => !alive.current || wanted.current.check || wanted.current.sleep || wanted.current.visit || !!wanted.current.clean;
+
+    if (scene === 'headphones') {
+      setTyping(false);
+      if (where.current !== 'seat') {
+        await walkTo(SPOT.seat, Y90, false);
+        await sitDown();
+        where.current = 'seat';
+      }
+      await face(Y20);
+      vibingTappedRef.current = false;
+      setVibing(true);
+      await hold(11500, stop);
+      setVibing(false);
+      vibingTappedRef.current = false;
+      if (!stop()) {
+        say('Aa patron, kulaklık vardı duymadım! Kontrol yapmaya hazırım.');
+        await hold(3400, stop);
+        say('');
+        if (!stop()) {
+          await face(Y180);
+          setTyping(true);
+        }
+      }
+      return;
+    }
+
+    if (scene === 'nap') {
+      setTyping(false);
+      if (where.current !== 'seat') {
+        await walkTo(SPOT.seat, Y90, false);
+        await sitDown();
+        where.current = 'seat';
+      }
+      await face(Y20);
+      setMicroNap(true);
+      await hold(9000, stop);
+      setMicroNap(false);
+      if (!stop()) {
+        say('Aa patron, gözlerimi dinlendiriyordum! Kontrol yapmaya hazırım.');
+        await hold(3400, stop);
+        say('');
+        if (!stop()) {
+          await face(Y180);
+          setTyping(true);
+        }
+      }
+      return;
+    }
+
+    if (scene === 'window') {
+      windowDaydreamRef.current = true;
+      if (where.current !== 'window') {
+        if (where.current === 'seat') await standUp();
+        where.current = 'window';
+        await walkTo(SPOT.window, Y90, true);
+      }
+      await face(Y135);
+      await hold(7200, stop);
+      windowDaydreamRef.current = false;
+      if (!stop()) {
+        await walkTo(SPOT.seat, Y90, false);
+        await sitDown();
+        where.current = 'seat';
+        await face(Y20);
+        say(GREETING);
+        await hold(GREET_HOLD_MS, () => wanted.current.check);
+        say('');
+        if (!stop()) {
+          await face(Y180);
+          setTyping(true);
+        }
+      }
+      return;
+    }
+
+    // Default aware open: sitting at desk with back turned, turns around to greet the boss.
+    wanted.current.greet = true;
+  }, [face, hold, say, sitDown, standUp, walkTo]);
+
   /** Charming autonomous idle scenarios once Kamil has his clean room. */
   const performIdle = useCallback(async () => {
     if (!cleanRef.current || where.current !== 'seat' || wanted.current.sleep || wanted.current.check || wanted.current.visit) return;
     const stop = () => !alive.current || wanted.current.check || wanted.current.sleep || wanted.current.visit || !!wanted.current.clean;
     const hour = new Date().getHours();
-    const kind = idleCounter.current % 5;
-    idleCounter.current += 1;
+    let kind = Math.floor(Math.random() * 5);
+    if (kind === lastIdleKind.current) kind = (kind + 1) % 5;
+    lastIdleKind.current = kind;
 
     if (kind === 0) {
       // Vibing with headphones: 1st tap doesn't break him out immediately; 2nd tap wakes him with an apology.
@@ -1155,12 +1262,19 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     await settle();
     say('');
     setTyping(false);
+    const wasAway = where.current === 'window' || where.current === 'board';
     await face(Y20);
     const ackLine = tapAckLine.current || TAP_LINE;
     tapAckLine.current = '';
-    say(ackLine);
+    say(ackLine, wasAway && where.current === 'window' ? 'house' : 'seat');
     await hold(ackLine === TAP_LINE ? TAP_LINE_MS : 2100);
     await settle();
+    if (wasAway) {
+      say('');
+      await walkTo(SPOT.seat, Y90, where.current === 'board');
+      await sitDown();
+      where.current = 'seat';
+    }
     const before = await seenBefore;
     const newest = before.reduce((most, event) => Math.max(most, event.id), 0);
 
@@ -1220,24 +1334,27 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     await settle();
     setScreen('mail');
 
-    // And the result, to the boss's face
+    // And the result, to the boss's face. When everything is up to date in the clean room, he stands up to dance!
     setTyping(false);
-    await face(Y20);
     const fresh = after.filter((event) => event.id > newest).length;
+    const celebrate = cleanRef.current && checked.refreshed && fresh === 0;
+    if (celebrate) await standUp();
+    await face(Y20);
     say(!checked.refreshed
       ? 'Üzgünüm patron, kontrolü bitiremedim. Son bildiklerim duruyor.'
       : fresh
         ? `Bitti patron, ${fresh} yeni şey var. Bildirimler'e koydum.`
         : 'Bitti patron, yeni bir şey yok. Her şey güncel.');
-    if (cleanRef.current && checked.refreshed) {
+    if (celebrate) {
       setDancing(true);
-      if (fresh === 0) setSparklesOn(true);
+      setSparklesOn(true);
     }
     await hold(RESULT_MS, () => wanted.current.check);
     setDancing(false);
     setSparklesOn(false);
     await settle();
     say('');
+    if (celebrate) await sitDown();
     await face(Y180);
     setTyping(true);
     await settle();
@@ -1312,24 +1429,42 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
         if (want.clean) {
           const targetColor = want.clean;
           want.clean = null;
+          want.launch = null;
           want.idle = false;
+          initialOpen.current = false;
           await performCleaning(targetColor);
         } else if (want.visit) {
           want.visit = false;
+          want.launch = null;
+          initialOpen.current = false;
           if (where.current === 'bed' || where.current === 'house') await leaveHouse();
+          else if (where.current === 'window' || where.current === 'board') {
+            await walkTo(SPOT.seat, Y90, where.current === 'board');
+            await sitDown();
+            where.current = 'seat';
+          }
           moving.current += 1;
           await receiveGuest();
           moving.current -= 1;
         } else if (want.check) {
           want.check = false;
+          want.launch = null;
           want.idle = false;
+          initialOpen.current = false;
           checking.current = true;
           await check();
           checking.current = false;
           want.check = false;
         } else if (want.sleep && where.current !== 'bed') {
-          if (where.current === 'house') {
-            // He has not come out yet today: he is simply still in bed.
+          want.launch = null;
+          setVibing(false);
+          setMicroNap(false);
+          windowDaydreamRef.current = false;
+          if (where.current === 'house' || initialOpen.current) {
+            // He is already asleep when the app opens: place him straight in bed without walking there.
+            initialOpen.current = false;
+            setTyping(false);
+            rig.sit.setValue(0);
             setLying(true);
             showView(rig, Y90);
             facing.current = Y90;
@@ -1344,13 +1479,21 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
             want.greet = true;
           }
         } else if (!want.sleep && (where.current === 'bed' || where.current === 'house')) {
+          initialOpen.current = false;
           await leaveHouse();
           want.greet = true;
+        } else if (want.launch) {
+          const scene = want.launch;
+          want.launch = null;
+          initialOpen.current = false;
+          await performLaunch(scene);
         } else if (want.greet) {
           want.greet = false;
+          initialOpen.current = false;
           await greet();
         } else if (want.idle) {
           want.idle = false;
+          initialOpen.current = false;
           await performIdle();
         } else {
           break;
@@ -1359,30 +1502,85 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     } finally {
       running.current = false;
     }
-  }, [animate, check, doorGlass, goHome, greet, leaveHouse, performCleaning, performIdle, receiveGuest, rig]);
+  }, [animate, check, doorGlass, goHome, greet, leaveHouse, performCleaning, performIdle, performLaunch, receiveGuest, rig, sitDown, walkTo]);
   driveRef.current = () => void drive();
 
-  // Opening the app: the first time he comes out of his house; after that he is already at his desk.
+  // Opening the app: in the old room he walks out of his house; in the clean room he starts already at his desk
+  // (back turned, ready to turn and greet) OR already caught in an unaware moment (headphones / micro-nap / window).
   useEffect(() => {
     alive.current = true;
+    const isClean = cleanRef.current;
     if (!introDone) {
       introDone = true;
-      where.current = 'house';
-      rig.sit.setValue(0);
-      showView(rig, Y20);
-      facing.current = Y20;
-      const inside = place(SPOT.bedside);
-      spotNow.current = inside;
-      posX.setValue(inside.x);
-      posY.setValue(inside.y);
-      setTyping(false);
-      setScreen('off');
+      if (!isClean) {
+        where.current = 'house';
+        rig.sit.setValue(0);
+        showView(rig, Y20);
+        facing.current = Y20;
+        const inside = place(SPOT.bedside);
+        spotNow.current = inside;
+        posX.setValue(inside.x);
+        posY.setValue(inside.y);
+        setTyping(false);
+        setScreen('off');
+      } else {
+        const scene = pickLaunchScene();
+        if (scene === 'window') {
+          where.current = 'window';
+          rig.sit.setValue(0);
+          showView(rig, Y135);
+          facing.current = Y135;
+          const atWin = place(SPOT.window);
+          spotNow.current = atWin;
+          posX.setValue(atWin.x);
+          posY.setValue(atWin.y);
+          setTyping(false);
+          setScreen('mail');
+          windowDaydreamRef.current = true;
+          wanted.current.launch = 'window';
+        } else {
+          where.current = 'seat';
+          rig.sit.setValue(1);
+          const atSeat = place(SPOT.seat);
+          spotNow.current = atSeat;
+          posX.setValue(atSeat.x);
+          posY.setValue(atSeat.y);
+          setScreen('mail');
+          if (scene === 'headphones') {
+            showView(rig, Y20);
+            facing.current = Y20;
+            setTyping(false);
+            setVibing(true);
+            wanted.current.launch = 'headphones';
+          } else if (scene === 'nap') {
+            showView(rig, Y20);
+            facing.current = Y20;
+            setTyping(false);
+            setMicroNap(true);
+            wanted.current.launch = 'nap';
+          } else {
+            showView(rig, Y180);
+            facing.current = Y180;
+            setTyping(true);
+            wanted.current.greet = true;
+          }
+        }
+      }
     } else {
       rig.sit.setValue(1);
     }
-    const started = setTimeout(() => driveRef.current(), wanted.current.known ? 300 : 1800);
+    const started = setTimeout(() => driveRef.current(), wanted.current.known ? 250 : 900);
     const appState = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
+        if (vibingRef.current || microNapRef.current || windowDaydreamRef.current) return;
+        if (cleanRef.current && !running.current && !checking.current && !cleaningRef.current && where.current === 'seat' && !wanted.current.sleep) {
+          const scene = pickLaunchScene();
+          if (scene === 'headphones' || scene === 'nap') {
+            wanted.current.launch = scene;
+            driveRef.current();
+            return;
+          }
+        }
         wanted.current.greet = true;
         driveRef.current();
       }
@@ -1437,6 +1635,13 @@ export function TodayKamil({ connection, gpu: gpuProp, upcoming, onUpdated, gues
     }
     if (microNapRef.current) {
       tapAckLine.current = 'Yok patron, uyumadım, gözlerimi dinlendiriyordum!';
+      wanted.current.check = true;
+      driveRef.current();
+      return;
+    }
+    if (windowDaydreamRef.current) {
+      windowDaydreamRef.current = false;
+      tapAckLine.current = 'Aa patron gelmişsiniz, pencereden dalmışım! Hemen bakıyorum.';
       wanted.current.check = true;
       driveRef.current();
       return;
